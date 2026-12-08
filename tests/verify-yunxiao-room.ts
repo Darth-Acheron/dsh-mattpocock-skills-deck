@@ -1524,6 +1524,378 @@ async function main(): Promise<void> {
       '7.3 updateIssue 以 MARKDOWN 格式更新标题正文，closeIssue 自动查询阶段 4 状态（100014）流转关闭，reopenIssue 流转回阶段 1（100005）',
       { updatedRes, closedRes, reopenedRes, updatePayloads },
     )
+
+    // 7.4 历史已关闭工作项满 139 条（0 张 open）仍可正常带锚建票，且不对已关闭票发 GetWorkitem
+    {
+      markersMod.clearYunxiaoIssueKeyCache()
+      const nowMs = Date.now()
+      const closedHistory = Array.from({ length: 139 }, (_, idx) => {
+        const num = 139 - idx
+        return {
+          id: ('closedhist0000000000000000' + String(num)).slice(-26),
+          serialNumber: 'ONTB-' + String(num),
+          subject: '历史已关闭规格 #' + String(num),
+          description: '',
+          formatType: null,
+          statusStageId: '4',
+          gmtCreate: nowMs - (idx + 1) * 3_600_000,
+          gmtModified: nowMs - (idx + 1) * 3_600_000,
+        }
+      })
+      const searchPages: number[] = []
+      const preCreateGets: string[] = []
+      let createdId = ''
+      let createdBody = ''
+      const histCtx: any = {
+        cwd: '/ws-write',
+        platform: writeCtx.platform,
+        fetch: async (url: string | URL, init?: RequestInit) => {
+          const u = String(url)
+          const method = String(init?.method || 'GET').toUpperCase()
+          if (u.includes('/platform/user')) {
+            return new Response(JSON.stringify({ id: '6a86ddf4dfcb465c20f193e2', username: 'BryanShao', name: 'BryanShao' }), { status: 200 })
+          }
+          if (u.includes('/workitemTypes')) {
+            return new Response(JSON.stringify([{ id: 'req-type-1', name: '需求', categoryId: 'Req', defaultType: true, enable: true }]), { status: 200 })
+          }
+          if (u.endsWith('/labels') && method === 'GET') {
+            return new Response(JSON.stringify([{ id: 'lbl-rfa', name: 'ready-for-agent', color: '#10B981' }]), { status: 200 })
+          }
+          if (u.endsWith('/workitems:search') && method === 'POST') {
+            const body = JSON.parse(String(init?.body || '{}'))
+            const page = Number(body.page || 1)
+            const perPage = Number(body.perPage || 100)
+            searchPages.push(page)
+            const start = (page - 1) * perPage
+            const slice = closedHistory.slice(start, start + perPage)
+            return new Response(JSON.stringify(slice), {
+              status: 200,
+              headers: {
+                'x-page': String(page),
+                'x-per-page': String(perPage),
+                'x-total': String(closedHistory.length),
+                'x-total-pages': String(Math.ceil(closedHistory.length / perPage)),
+              },
+            })
+          }
+          if (u.endsWith('/workitems') && method === 'POST') {
+            const body = JSON.parse(String(init?.body || '{}'))
+            createdId = 'createdontb000000000000140'
+            createdBody = String(body.description || '')
+            return new Response(JSON.stringify({ id: createdId }), { status: 200 })
+          }
+          const wiMatch = u.match(/\/workitems\/([^/?]+)$/)
+          if (wiMatch && method === 'GET') {
+            const wid = decodeURIComponent(wiMatch[1])
+            if (!createdId) preCreateGets.push(wid)
+            return new Response(
+              JSON.stringify({
+                id: createdId,
+                serialNumber: 'ONTB-140',
+                subject: '新规格 #140',
+                description: createdBody,
+                formatType: 'MARKDOWN',
+                workitemType: { id: 'req-type-1' },
+                statusStageId: '1',
+                assignedTo: { id: '6a86ddf4dfcb465c20f193e2', name: 'BryanShao' },
+                labels: [{ id: 'lbl-rfa', name: 'ready-for-agent', color: '#10B981' }],
+                gmtCreate: nowMs,
+                gmtModified: nowMs,
+              }),
+              { status: 200 },
+            )
+          }
+          return new Response('[]', { status: 200 })
+        },
+      }
+      const createdAfter139 = await backend.create(
+        repoRef,
+        { title: '新规格 #140', body: '# Spec 140', type: 'spec', labels: ['ready-for-agent'], idempotencyKey: 'auto-ontb-140' },
+        histCtx,
+      )
+      check(
+        createdAfter139.ok === true &&
+          createdAfter139.data.key === '140' &&
+          searchPages.length === 2 &&
+          searchPages[0] === 1 &&
+          searchPages[1] === 2 &&
+          preCreateGets.length === 0,
+        '7.4 历史已关闭工作项累计 139 条（0 张 open）时仍可正常带锚建票，且回查阶段对已关闭票发 0 次 GetWorkitem',
+        { createdAfter139, searchPages, preCreateGets },
+      )
+    }
+
+    // 7.5 跨页命中 open 幂等锚并忽略已关闭同锚票：第 1 页全是已关闭票（含同锚），第 2 页有 1 张缺正文 open 票
+    {
+      markersMod.clearYunxiaoIssueKeyCache()
+      const nowMs = Date.now()
+      const page1Rows = Array.from({ length: 100 }, (_, idx) => ({
+        id: ('p1closed000000000000000000' + String(idx + 1)).slice(-26),
+        serialNumber: 'ONTB-' + String(200 - idx),
+        subject: '已关闭历史票',
+        description: idx === 0 ? '<!-- DSH-IDEMPOTENCY-KEY: cross-page-anchor -->\n已关闭不该命中' : '',
+        formatType: idx === 0 ? 'MARKDOWN' : null,
+        statusStageId: '4',
+        gmtCreate: nowMs - (idx + 1) * 60_000,
+      }))
+      const openTargetId = 'p2opentarget00000000000088'
+      const page2Rows = [
+        {
+          id: openTargetId,
+          serialNumber: 'ONTB-88',
+          subject: '第 2 页未关闭同锚票',
+          description: '',
+          formatType: null,
+          statusStageId: '1',
+          gmtCreate: nowMs - 200 * 60_000,
+        },
+      ]
+      const getCalls: string[] = []
+      let postCalls = 0
+      const crossCtx: any = {
+        cwd: '/ws-write',
+        platform: writeCtx.platform,
+        fetch: async (url: string | URL, init?: RequestInit) => {
+          const u = String(url)
+          const method = String(init?.method || 'GET').toUpperCase()
+          if (u.endsWith('/workitems:search') && method === 'POST') {
+            const body = JSON.parse(String(init?.body || '{}'))
+            const page = Number(body.page || 1)
+            return new Response(JSON.stringify(page === 1 ? page1Rows : page2Rows), {
+              status: 200,
+              headers: { 'x-page': String(page), 'x-per-page': '100', 'x-total': '101', 'x-total-pages': '2' },
+            })
+          }
+          if (u.endsWith('/workitems') && method === 'POST') {
+            postCalls += 1
+            return new Response(JSON.stringify({ id: 'should-not-create' }), { status: 200 })
+          }
+          const wiMatch = u.match(/\/workitems\/([^/?]+)$/)
+          if (wiMatch && method === 'GET') {
+            const wid = decodeURIComponent(wiMatch[1])
+            getCalls.push(wid)
+            return new Response(
+              JSON.stringify({
+                id: openTargetId,
+                serialNumber: 'ONTB-88',
+                subject: '第 2 页未关闭同锚票',
+                description: '<!-- DSH-IDEMPOTENCY-KEY: cross-page-anchor -->\n正文内容',
+                formatType: 'MARKDOWN',
+                statusStageId: '1',
+                gmtCreate: nowMs - 200 * 60_000,
+                gmtModified: nowMs - 200 * 60_000,
+              }),
+              { status: 200 },
+            )
+          }
+          return new Response('[]', { status: 200 })
+        },
+      }
+      const reused = await backend.create(
+        repoRef,
+        { title: '跨页幂等重试', body: '# body', type: 'spec', idempotencyKey: 'cross-page-anchor' },
+        crossCtx,
+      )
+      check(
+        reused.ok === true &&
+          reused.data.key === '88' &&
+          postCalls === 0 &&
+          getCalls.length === 1 &&
+          getCalls[0] === openTargetId,
+        '7.5 跨页回查忽略已关闭同锚票，跳过全部已关闭票详情，仅对第 2 页 open 候选发 1 次 GetWorkitem 并准确复用 #88',
+        { reused, postCalls, getCalls },
+      )
+    }
+
+    // 7.6 真正回查超预算 / GetWorkitem 500 失败：如实拦截建票并保留真实原因，不被「这个后端没有这项能力」覆盖；窗口外超预算则安全放行
+    {
+      markersMod.clearYunxiaoIssueKeyCache()
+      const nowMs = Date.now()
+      // 场景 A：45 张都在近 30 分钟内且缺正文 -> 超 40 张补齐预算，拦截并透出真实原因
+      const recentOpen45 = Array.from({ length: 45 }, (_, idx) => ({
+        id: ('recentopen0000000000000000' + String(idx + 1)).slice(-26),
+        serialNumber: 'ONTB-' + String(500 - idx),
+        subject: '近 30 分钟未关闭票',
+        description: '',
+        formatType: null,
+        statusStageId: '1',
+        gmtCreate: nowMs - (idx + 1) * 10_000,
+      }))
+      let budgetPostCalls = 0
+      const budgetFailCtx: any = {
+        cwd: '/ws-write',
+        platform: writeCtx.platform,
+        fetch: async (url: string | URL, init?: RequestInit) => {
+          const u = String(url)
+          const method = String(init?.method || 'GET').toUpperCase()
+          if (u.endsWith('/workitems:search') && method === 'POST') {
+            return new Response(JSON.stringify(recentOpen45), {
+              status: 200,
+              headers: { 'x-page': '1', 'x-per-page': '100', 'x-total': '45', 'x-total-pages': '1' },
+            })
+          }
+          if (u.endsWith('/workitems') && method === 'POST') {
+            budgetPostCalls += 1
+            return new Response(JSON.stringify({ id: 'should-not-create' }), { status: 200 })
+          }
+          const wiMatch = u.match(/\/workitems\/([^/?]+)$/)
+          if (wiMatch && method === 'GET') {
+            const wid = decodeURIComponent(wiMatch[1])
+            return new Response(
+              JSON.stringify({
+                id: wid,
+                serialNumber: 'ONTB-500',
+                subject: '近 30 分钟未关闭票',
+                description: '普通正文无锚',
+                formatType: 'MARKDOWN',
+                statusStageId: '1',
+                gmtCreate: nowMs - 10_000,
+              }),
+              { status: 200 },
+            )
+          }
+          return new Response('[]', { status: 200 })
+        },
+      }
+      const budgetRes = await backend.create(
+        repoRef,
+        { title: '预算超限拦截', body: '# body', type: 'issue', idempotencyKey: 'budget-over-key' },
+        budgetFailCtx,
+      )
+
+      // 场景 B：GetWorkitem 返回 500 -> 不得静默吞错建重复票，必须以 anchor-lookup 失败返回
+      let err500PostCalls = 0
+      const err500Ctx: any = {
+        cwd: '/ws-write',
+        platform: writeCtx.platform,
+        fetch: async (url: string | URL, init?: RequestInit) => {
+          const u = String(url)
+          const method = String(init?.method || 'GET').toUpperCase()
+          if (u.endsWith('/workitems:search') && method === 'POST') {
+            return new Response(
+              JSON.stringify([
+                {
+                  id: 'openfail500000000000000001',
+                  serialNumber: 'ONTB-601',
+                  subject: '补齐详情 500',
+                  description: '',
+                  formatType: null,
+                  statusStageId: '1',
+                  gmtCreate: nowMs - 60_000,
+                },
+              ]),
+              { status: 200, headers: { 'x-page': '1', 'x-per-page': '100', 'x-total': '1', 'x-total-pages': '1' } },
+            )
+          }
+          if (u.endsWith('/workitems') && method === 'POST') {
+            err500PostCalls += 1
+            return new Response(JSON.stringify({ id: 'should-not-create' }), { status: 200 })
+          }
+          if (u.includes('/workitems/openfail500000000000000001') && method === 'GET') {
+            return new Response(JSON.stringify({ errorMessage: 'Internal Server Error' }), { status: 500 })
+          }
+          return new Response('[]', { status: 200 })
+        },
+      }
+      const err500Res = await backend.create(
+        repoRef,
+        { title: '详情500拦截', body: '# body', type: 'issue', idempotencyKey: 'detail-500-key' },
+        err500Ctx,
+      )
+
+      // 场景 C：45 张缺正文 open 票，但前 40 张查完无锚、第 41 张起创建时间已在 30 分钟窗口外 -> 安全放行建票
+      const mixedOpen45 = Array.from({ length: 45 }, (_, idx) => ({
+        id: ('mixedopen00000000000000000' + String(idx + 1)).slice(-26),
+        serialNumber: 'ONTB-' + String(700 - idx),
+        subject: '混合时间窗未关闭票',
+        description: '',
+        formatType: null,
+        statusStageId: '1',
+        gmtCreate: idx < 40 ? nowMs - (idx + 1) * 10_000 : nowMs - 2 * 3_600_000 - idx * 10_000,
+      }))
+      let mixedCreated = false
+      const mixedCtx: any = {
+        cwd: '/ws-write',
+        platform: writeCtx.platform,
+        fetch: async (url: string | URL, init?: RequestInit) => {
+          const u = String(url)
+          const method = String(init?.method || 'GET').toUpperCase()
+          if (u.includes('/platform/user')) {
+            return new Response(JSON.stringify({ id: '6a86ddf4dfcb465c20f193e2', username: 'BryanShao', name: 'BryanShao' }), { status: 200 })
+          }
+          if (u.includes('/workitemTypes')) {
+            return new Response(JSON.stringify([{ id: 'task-type-1', name: '任务', categoryId: 'Task', defaultType: true, enable: true }]), { status: 200 })
+          }
+          if (u.endsWith('/workitems:search') && method === 'POST') {
+            return new Response(JSON.stringify(mixedOpen45), {
+              status: 200,
+              headers: { 'x-page': '1', 'x-per-page': '100', 'x-total': '45', 'x-total-pages': '1' },
+            })
+          }
+          if (u.endsWith('/workitems') && method === 'POST') {
+            mixedCreated = true
+            return new Response(JSON.stringify({ id: 'createdmixed00000000000701' }), { status: 200 })
+          }
+          const wiMatch = u.match(/\/workitems\/([^/?]+)$/)
+          if (wiMatch && method === 'GET') {
+            const wid = decodeURIComponent(wiMatch[1])
+            if (wid === 'createdmixed00000000000701') {
+              return new Response(
+                JSON.stringify({
+                  id: wid,
+                  serialNumber: 'ONTB-701',
+                  subject: '窗口外放行新票',
+                  description: '<!-- DSH-IDEMPOTENCY-KEY: outside-window-ok -->\n# body',
+                  formatType: 'MARKDOWN',
+                  workitemType: { id: 'task-type-1' },
+                  statusStageId: '1',
+                  assignedTo: { id: '6a86ddf4dfcb465c20f193e2', name: 'BryanShao' },
+                  gmtCreate: nowMs,
+                  gmtModified: nowMs,
+                }),
+                { status: 200 },
+              )
+            }
+            return new Response(
+              JSON.stringify({
+                id: wid,
+                serialNumber: 'ONTB-700',
+                subject: '混合时间窗未关闭票',
+                description: '普通正文无锚',
+                formatType: 'MARKDOWN',
+                statusStageId: '1',
+                gmtCreate: nowMs - 10_000,
+              }),
+              { status: 200 },
+            )
+          }
+          return new Response('[]', { status: 200 })
+        },
+      }
+      const outsideWindowRes = await backend.create(
+        repoRef,
+        { title: '窗口外放行新票', body: '# body', type: 'issue', idempotencyKey: 'outside-window-ok' },
+        mixedCtx,
+      )
+
+      check(
+        budgetRes.ok === false &&
+          budgetRes.error.stage === 'anchor-lookup' &&
+          budgetRes.error.message.includes('带锚创建的回查没能做成') &&
+          budgetRes.error.message.includes('超过 40 张') &&
+          !budgetRes.error.message.includes('这个后端没有这项能力') &&
+          budgetPostCalls === 0 &&
+          err500Res.ok === false &&
+          err500Res.error.stage === 'anchor-lookup' &&
+          err500Res.error.message.includes('补齐未关闭工作项') &&
+          err500PostCalls === 0 &&
+          outsideWindowRes.ok === true &&
+          outsideWindowRes.data.key === '701' &&
+          mixedCreated === true,
+        '7.6 近 30 分钟超 40 张未关闭票或 GetWorkitem 500 均如实报 anchor-lookup 失败且不被「后端无此能力」覆盖；超预算候选已落在 30 分钟窗口外时安全放行建票',
+        { budgetRes, budgetPostCalls, err500Res, err500PostCalls, outsideWindowRes, mixedCreated },
+      )
+    }
   }
 
   console.log('\n== Slice 8：认领真源（setAssignees 同步 DSH-ASSIGNEES 与原生负责人/参与人）、Markdown 评论与标签闭环（含 HTTP 204 空标签） ==')

@@ -445,6 +445,10 @@ const EXEMPTS: ExemptRow[] = [
   { file: 'src/tracker/detection/detectionService.ts', name: 'nowMs', reason: '读钟时刻（Date.now），不是可调参数' },
   { file: 'src/tracker/rooms/github/transport/client.ts', name: 'elapsedMs', reason: '测量用局部变量（耗时），不是可调参数' },
   { file: 'src/tracker/rooms/github/routing/idempotency.ts', name: 'nowMs', reason: '读钟时刻（Date.now），不是可调参数' },
+  { file: 'src/tracker/rooms/yunxiao/issues/idempotency.ts', name: 'nowMs', reason: '读钟时刻（Date.now），不是可调参数' },
+  { file: 'src/tracker/rooms/yunxiao/issues/idempotency.ts', name: 'lookbackCutoffMs', reason: '按已登记的 IDEMPOTENCY_LOOKBACK_MS 算出来的回看截止时刻，不是可调参数' },
+  { file: 'src/tracker/rooms/yunxiao/issues/idempotency.ts', name: 'oldestCheckedMs', reason: '本轮已检候选里最早一条的创建时间，只用来判是否已离开回看窗口，不是可调参数' },
+  { file: 'src/tracker/rooms/yunxiao/issues/idempotency.ts', name: 'oldestOnPageMs', reason: '当前页最后一条工作项的创建时间，只用来判翻页是否已离开回看窗口，不是可调参数' },
   { file: 'src/tracker/rooms/github/read/issues.ts', name: 'latencyMs', reason: '测量用局部变量（耗时），不是可调参数' },
   // #1698：KPI 投影里的「上次校准时刻」，0 表示不知道时刻（界面显示占位），不是可调参数。
   { file: 'src/client/kernel/store-derived.ts', name: 'atMs', reason: '界面占位：0 表示不知道上次校准时刻，不是可调参数' },
