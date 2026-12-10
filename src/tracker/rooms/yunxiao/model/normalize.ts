@@ -96,23 +96,98 @@ export function deriveYunxiaoIssueType(raw: unknown, labels?: readonly Label[]):
   return ISSUE_TYPE.ISSUE as IssueType
 }
 
-/** 提取工作流阶段标识 statusStageId（兼容顶层 statusStageId 与嵌套 status.statusStageId / status.stageId）。 */
-export function extractStatusStageId(raw: unknown): string {
-  const bag = asBag(raw)
-  if (!bag) return ''
-  if (bag['statusStageId'] !== undefined && bag['statusStageId'] !== null) return String(bag['statusStageId']).trim()
-  const sb = asBag(bag['status'])
-  if (sb && sb['statusStageId'] != null) return String(sb['statusStageId']).trim()
-  if (sb && sb['stageId'] != null) return String(sb['stageId']).trim()
+/** 云效工作流阶段标识常量：阶段 1（待处理）、2（处理中）、4（已完成）、5（已取消）。 */
+export const YUNXIAO_STAGE_TODO = '1'
+export const YUNXIAO_STAGE_IN_PROGRESS = '2'
+export const YUNXIAO_STAGE_COMPLETED = '4'
+export const YUNXIAO_STAGE_CANCELED = '5'
+
+/** 云效系统预设工作项状态 ID 常量：待处理（100005）、处理中（100010）、已完成（100014）、已取消（141230）。 */
+const COMPLETED_STATUS_IDS = new Set(['100014'])
+const COMPLETED_STATUS_NAME_ENS = new Set(['done', 'completed', 'closed'])
+const COMPLETED_STATUS_NAMES = new Set(['已完成', '已关闭', '完成'])
+const CANCELED_STATUS_IDS = new Set(['141230'])
+const CANCELED_STATUS_NAME_ENS = new Set(['canceled', 'cancelled'])
+const CANCELED_STATUS_NAMES = new Set(['已取消'])
+const REOPEN_STATUS_IDS = new Set(['100005', '100010'])
+const REOPEN_STATUS_NAME_ENS = new Set(['to do', 'todo', 'open', 'in progress', 'doing'])
+const REOPEN_STATUS_NAMES = new Set(['待处理', '待办', '处理中', '进行中'])
+
+/** 提取状态对象（statuses[] 元素或工作项嵌套 status 对象）的唯一标识。 */
+export function readYunxiaoStatusId(statusItem: unknown): string {
+  const sb = asBag(statusItem)
+  if (!sb) return ''
+  if (typeof sb['id'] === 'string') return sb['id'].trim()
+  if (typeof sb['statusId'] === 'string') return sb['statusId'].trim()
+  if (typeof sb['identifier'] === 'string') return sb['identifier'].trim()
   return ''
 }
 
-/** 将工作流阶段映射为契约两态 state 与关闭原因 reason（阶段 4 已完成、阶段 5 已取消映射为 closed，其余为 open）。 */
+function matchesYunxiaoStatus(
+  statusItem: unknown,
+  ids: ReadonlySet<string>,
+  nameEns: ReadonlySet<string>,
+  names: ReadonlySet<string>,
+): boolean {
+  const sb = asBag(statusItem)
+  if (!sb) return false
+  const id = readYunxiaoStatusId(sb)
+  if (id && ids.has(id)) return true
+  const nameEn = typeof sb['nameEn'] === 'string' ? sb['nameEn'].trim().toLowerCase() : ''
+  if (nameEn && nameEns.has(nameEn)) return true
+  const name = typeof sb['name'] === 'string' ? sb['name'].trim() : ''
+  const displayName = typeof sb['displayName'] === 'string' ? sb['displayName'].trim() : ''
+  return (name !== '' && names.has(name)) || (displayName !== '' && names.has(displayName))
+}
+
+/** 判断状态对象是否表示已完成/已关闭终态（兼容 nameEn、name、displayName 与内置完成状态 ID 100014）。 */
+export function isYunxiaoCompletedStatus(statusItem: unknown): boolean {
+  return matchesYunxiaoStatus(statusItem, COMPLETED_STATUS_IDS, COMPLETED_STATUS_NAME_ENS, COMPLETED_STATUS_NAMES)
+}
+
+/** 判断状态对象是否表示已取消终态（兼容 nameEn、name、displayName 与内置取消状态 ID 141230）。 */
+export function isYunxiaoCanceledStatus(statusItem: unknown): boolean {
+  return matchesYunxiaoStatus(statusItem, CANCELED_STATUS_IDS, CANCELED_STATUS_NAME_ENS, CANCELED_STATUS_NAMES)
+}
+
+/** 判断状态对象是否表示初始或进行中状态（供重开工作项兜底匹配使用）。 */
+export function isYunxiaoReopenStatus(statusItem: unknown): boolean {
+  return matchesYunxiaoStatus(statusItem, REOPEN_STATUS_IDS, REOPEN_STATUS_NAME_ENS, REOPEN_STATUS_NAMES)
+}
+
+/** 提取工作流阶段标识 statusStageId（兼容工作项顶层、单个状态对象及嵌套 status 子对象的阶段字段）。 */
+export function extractStatusStageId(raw: unknown): string {
+  const bag = asBag(raw)
+  if (!bag) return ''
+  const direct = bag['statusStageId'] ?? bag['stageId'] ?? bag['stage'] ?? bag['workflowStageIdentifier']
+  if (direct !== undefined && direct !== null) return String(direct).trim()
+  const sb = asBag(bag['status'])
+  if (sb) {
+    const nested = sb['statusStageId'] ?? sb['stageId'] ?? sb['stage'] ?? sb['workflowStageIdentifier']
+    if (nested !== undefined && nested !== null) return String(nested).trim()
+  }
+  return ''
+}
+
+/**
+ * 将工作流阶段或嵌套 status 对象映射为契约两态 state 与关闭原因 reason：
+ *   1. 优先按阶段标识判定（阶段 4 -> closed/completed，阶段 5 -> closed/not_planned，其余非空阶段 -> open）；
+ *   2. 当顶层 statusStageId 缺失为空时，检查嵌套 status 对象的名称、英文名与状态 ID 进行兜底推导。
+ */
 export function deriveYunxiaoStateAndReason(raw: unknown): { state: State; reason: ClosedReason } {
   const stageId = extractStatusStageId(raw)
-  if (stageId === '4') return { state: STATE.CLOSED as State, reason: CLOSED_REASON.COMPLETED as ClosedReason }
-  if (stageId === '5') return { state: STATE.CLOSED as State, reason: 'not_planned' as ClosedReason }
+  if (stageId === YUNXIAO_STAGE_COMPLETED) return { state: STATE.CLOSED as State, reason: CLOSED_REASON.COMPLETED as ClosedReason }
+  if (stageId === YUNXIAO_STAGE_CANCELED) return { state: STATE.CLOSED as State, reason: 'not_planned' as ClosedReason }
   const bag = asBag(raw)
+  if (!stageId && bag) {
+    const statusObj = bag['status']
+    if (isYunxiaoCompletedStatus(statusObj)) {
+      return { state: STATE.CLOSED as State, reason: CLOSED_REASON.COMPLETED as ClosedReason }
+    }
+    if (isYunxiaoCanceledStatus(statusObj)) {
+      return { state: STATE.CLOSED as State, reason: 'not_planned' as ClosedReason }
+    }
+  }
   const rawState = bag && typeof bag['state'] === 'string' ? bag['state'].trim().toLowerCase() : ''
   if (rawState === 'closed' || rawState === 'close') {
     return { state: STATE.CLOSED as State, reason: (bag && typeof bag['reason'] === 'string' ? bag['reason'].trim() : CLOSED_REASON.COMPLETED) as ClosedReason }

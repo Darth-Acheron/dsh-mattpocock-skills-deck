@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-10T08:03:37.675Z",
+  "generatedAt": "2026-12-10T08:05:09.701Z",
   "generatedBy": "node scripts/gate-map.mts",
   "chainLength": 609,
   "gateCount": 609,
@@ -14196,7 +14196,7 @@
       "unattributed": false,
       "buildOutputOnly": false,
       "completionRecord": true,
-      "expectedAssertions": 60,
+      "expectedAssertions": 62,
       "reason": "归属来自 文件头 // 门禁归属: 注释（共 36 条）"
     },
     {
