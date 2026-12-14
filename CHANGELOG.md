@@ -1,3 +1,28 @@
+## 2026-12-14 · v1.9.0-beta.36 测试版：根治云效后端工作项超 50 条时的 N+1 HTTP 扇出超时与 30 秒冷却死循环，并汇总云效状态兜底、建票幂等回查与本地快照库并发读写更新
+
+- **这是什么**：版本号从 `1.9.0-beta.35` 推进到 `1.9.0-beta.36`。这一版重点解决云效（Yunxiao）项目工作项超过 50 条后面板持续超时触发 30 秒冷却熔断、无法刷出新建探索地图与工单的核心稳定性问题；同时汇总自 `v1.9.0-beta.35` 以来合入的云效工作流状态兜底（#14）、首次建票自动创建标签补齐默认颜色（#10）、地图规划 `DSH-PARENT` 读回校验修正（#12）、云效建票幂等回查防百条死锁、本地快照库多窗口读写锁（#1930–#1936）与列表父子边完整度修复。
+- **为什么必须重发一版**：在工作项超过 50 条的云效项目中，一次列表刷新或 `deck_map_plan_create` 建边此前会在短时间内扇出 100 至 700+ 次 HTTP 请求，将带鉴权单请求耗时拖慢至 3.5–8.8 秒，直接触发 `read.degraded: list:transport` 与 30 秒通路冷却死循环，使右侧面板长期卡在旧快照里。本次从根因上把五条扇出路径逐一收口，同时严格守住四条正文隐藏标记语义不变量。
+
+### 根治云效后端 N+1 HTTP 扇出超时与 30 秒冷却死循环
+
+- **改法**：
+  - **富化前置过滤**：`issues/read.ts` 的 `listIssues` 在调用详情补齐前先按 `state`、`keys`、`since`、`parentKey` 与标签过滤摘要行；`issues/sub-issues.ts` 的 `listSubIssues` 跳过原生 `parentId` 已明确指向他处的行，避免已关闭历史票白做 2N 富化。
+  - **详情 LRU 缓存与统一写失效**：新增 `support/bounded-ref-cache.ts` 与 `issues/detail-cache.ts`，按 `(refId, workitemId, gmtModified)` 复用完整详情，空正文工作项规范化为 `description: ''` 后可入缓存；在 `issues/shared.ts` 收口所有工作项与关系写操作，远端写成功后即时失效缓存；为写前局部环检设置 `SNAPSHOT_TTL_MS` 短新鲜窗口，防止外部网页编辑漏检依赖环。
+  - **`DEPEND_ON` 矩阵能力缓存与批量降级**：新增 `graph/relation-capability.ts`，按 `(refId, workitemTypeId)` 缓存项目原生 `DEPEND_ON` 能力并在途复用并发探测，默认企业禁用时跳过无效探测；列表与子票批量富化中单条探测失败按真实读操作名记降级日志并回退正文 `DSH-BLOCKED-BY`，不再炸毁整表。
+  - **薄行分页与局部 BFS 环检**：`issues/pages.ts` 的 `listPage` 回归薄行契约，跳过单票详情与图谱富化；`graph/write.ts` 的 `setBlockedBy` 改为从目标阻塞方出发做局部 BFS 环检，替代全仓扫描。
+- **门禁**：`tests/verify-yunxiao-room.ts` 新增 Slice 13 的 6 项回归断言（共 68 项全绿）；`tests/verify-yunxiao-config-and-remote.ts`（35/35）、`tests/verify-file-granularity.ts`、`tests/verify-dependency-rules.ts`、`tests/verify-time-config.ts`、`tests/verify-error-single-source.ts` 全绿。
+- **对应提交**：`bd7c0b6c`。
+
+### 云效建票与工作流健壮性及本地快照库并发读写汇总（#10、#12、#14、#1930–#1936）
+
+- **改法**：云效工作流接口缺失 `statusStageId` 时按状态语义与内置状态 ID 兜底关闭与重开（#14，`96bf75be`）；云效新项目首次自动创建标签时补齐默认颜色避免静默丢失（#10，`215afaef`）；地图规划读回校验不再将正文 `DSH-PARENT` 误判为整份文件（#12，`2256e908`）；修复云效建票幂等回查在历史工作项满百条时永久死锁的问题（`8c547f9a`）；合入本地快照库读写锁与多窗口并发写更新（#1930–#1936，`94bdd8df`），修复列表扫描覆写父子边完整度与缺省阻塞数组导致父子层级丢失的问题（`259e701f`），并将随包底座依赖 `dsh-featherhunter-plugin-base` 升级到 `0.1.9`（`8604cd16`）。
+
+### 版本号与安装命令
+
+- **改法**：安装命令与两份版本号推进到 `1.9.0-beta.36`；`tests/verify-config-store-package.ts` 的候选版断言同步更新。
+- **验证**：`node scripts/build.mts`、`tests/verify-config-store-package.ts`、`npm run typecheck` 与 `npm run verify:parallel` 核验通过。
+- **对应提交**：本提交。
+
 ## 2026-11-23 · v1.9.0-beta.35 测试版：探索地图完成后增加关闭护栏、直达 /to-spec 的「生成规格」交棒按钮与已关闭地图补救入口，并修复 to-tickets 连续建票自动刷新与详情回放（#130、#131）
 
 - **这是什么**：版本号从 `1.9.0-beta.34` 推进到 `1.9.0-beta.35`。这一版补齐探索地图（`wayfinder:map`）迷雾清零后交棒至 `/to-spec` 的三处断点，并修复 `to-tickets` 批量建实施票后面板不自动刷新、首次刷新规格层级错乱以及点开子票详情正文缺失卡顿的问题。同时汇总自 `v1.9.0-beta.34-yunxiao` 以来的云效三步引导向导（#21–#24）、三级层级树视图（#26、#30）、已删除工单墓碑对账（#127）、宿主重载快照刷新（#128）与右侧面板空白修复（#129）。
