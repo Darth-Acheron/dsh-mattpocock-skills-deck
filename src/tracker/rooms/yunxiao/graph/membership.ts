@@ -47,18 +47,18 @@ import {
 } from '../model/description-markers.js'
 import { bodyOfWorkitem, normalizeYunxiaoIssue } from '../model/normalize.js'
 import {
-  requestWorkitemRelationRecordCreate,
-  requestWorkitemRelationRecordDelete,
   requestWorkitemRelationRecordsList,
-  requestWorkitemUpdate,
 } from '../requests.js'
 import {
   checkExpectedUpdatedAt,
+  createYunxiaoWorkitemRelation,
+  deleteYunxiaoWorkitemRelation,
   errMsg,
   extractAssigneeLogins,
   extractRelationWorkitemId,
   fetchRawWorkitem,
   resolveProjectRef,
+  updateYunxiaoWorkitem,
   resolveRequiredWorkitemId,
   type CtxLike,
   type RawBag,
@@ -122,9 +122,9 @@ async function removeNativeParentRelations(
 ): Promise<void> {
   for (const oldPid of oldParentIds) {
     try {
-      await requestWorkitemRelationRecordDelete(
+      await deleteYunxiaoWorkitemRelation(
         opCtx,
-        proj.organizationId,
+        proj,
         childWorkitemId,
         'PARENT',
         oldPid,
@@ -134,9 +134,9 @@ async function removeNativeParentRelations(
       /* best-effort */
     }
     try {
-      await requestWorkitemRelationRecordDelete(
+      await deleteYunxiaoWorkitemRelation(
         opCtx,
-        proj.organizationId,
+        proj,
         childWorkitemId,
         'ASSOCIATED',
         oldPid,
@@ -206,9 +206,9 @@ export async function setParent(
      * 与关系记录负责，更新里发它属冗余（见文件头第 3 条）。正文无需改写时调用方自行跳过本函数；
      * 失败按云效判档返回该失败，成功返回 null。 */
     const putDescriptionMarker = async (newBody: string, failureMessage: string): Promise<OpResult<Issue> | null> => {
-      const updRes = await requestWorkitemUpdate(
+      const updRes = await updateYunxiaoWorkitem(
         effective,
-        proj.organizationId,
+        proj,
         childFetched.workitemId,
         { description: newBody, formatType: 'MARKDOWN' },
         GITLAB_READ_TIMEOUT_MS,
@@ -338,9 +338,9 @@ export async function setParent(
     // 新建 PARENT 关系成功时成立，矩阵约束降级成 ASSOCIATED 时不成立（原生 parentId 未被这次写入改动）。
     let nativeParentEstablished = parentAlreadyNative
     if (!parentAlreadyNative) {
-      const relRes = await requestWorkitemRelationRecordCreate(
+      const relRes = await createYunxiaoWorkitemRelation(
         effective,
-        proj.organizationId,
+        proj,
         childFetched.workitemId,
         'PARENT',
         wantParentId,
@@ -348,9 +348,9 @@ export async function setParent(
       )
       if (!relRes.ok) {
         if (isRelationMatrixConstraintError(relRes)) {
-          const assocRes = await requestWorkitemRelationRecordCreate(
+          const assocRes = await createYunxiaoWorkitemRelation(
             effective,
-            proj.organizationId,
+            proj,
             childFetched.workitemId,
             'ASSOCIATED',
             wantParentId,
@@ -413,9 +413,9 @@ export async function setAssignees(
       participants: wanted.length > 0 ? userResolved.participantIds : [],
     }
 
-    const updRes = await requestWorkitemUpdate(
+    const updRes = await updateYunxiaoWorkitem(
       effective,
-      proj.organizationId,
+      proj,
       fetched.workitemId,
       updateFields,
       GITLAB_READ_TIMEOUT_MS,

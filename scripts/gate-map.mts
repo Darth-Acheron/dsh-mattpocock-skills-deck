@@ -896,10 +896,11 @@ export const COMPLETION_RECORDED_GATES: Record<string, number> = {
   'verify-1926-flash-scope': 29,
   // 2026-11-10 #01–#05（规格 #00 + 架构加深）：两扇 Yunxiao 门禁分别覆盖配置与远端识别 33 条、房间与跨层接线契约 41 条；
   // 2026-11-11 #01/#05：新增空项目首次创建标签默认色回归（+1）与无 stage 工作流关闭重开兜底及读回状态归一化回归（+2），房间门禁实测 62 条。
+  // 2026-12-14 云效 N+1 根治：新增前置过滤、详情 LRU 缓存与写失效、DEPEND_ON 矩阵能力缓存、薄行 listPage、局部环检与四条正文隐藏标记不变量 6 项回归断言（+6），房间门禁实测 68 条。
   // 房间门禁覆盖父票解析失败、分页头与满页边界、正反向原生关系探测失败后的诚实完整度、零配置 Projex+Codeup 一体化开仓、四后端注册与三阶段环境检查及沙箱冒烟门控，期望按单跑 GATE-RESULT 登记。
   'verify-yunxiao-config-and-remote': 35,
   'verify-yunxiao-onboarding-wizard': 48, // #24：发现、三模式置备、SSH 回退、bind 失败守卫与半成功重推双深链
-  'verify-yunxiao-room': 62,
+  'verify-yunxiao-room': 68,
   'verify-131-map-handoff-guard': 24, // #131：探索地图关闭护栏、容器交棒状态与生成规格动作入口
 }
 

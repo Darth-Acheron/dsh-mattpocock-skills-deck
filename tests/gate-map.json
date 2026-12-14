@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-10T08:05:09.701Z",
+  "generatedAt": "2026-12-14T06:39:38.713Z",
   "generatedBy": "node scripts/gate-map.mts",
   "chainLength": 609,
   "gateCount": 609,
@@ -10,7 +10,7 @@
   "completionRecordedGates": 152,
   "smokeLength": 8,
   "smokeCompletionRecordedGates": 5,
-  "graphFileCount": 1006,
+  "graphFileCount": 1009,
   "gates": [
     {
       "step": "node tests/verify-1207-splice-ts.ts",
@@ -14149,9 +14149,11 @@
         "src/tracker/rooms/yunxiao/comments/write.ts",
         "src/tracker/rooms/yunxiao/graph/membership.ts",
         "src/tracker/rooms/yunxiao/graph/read.ts",
+        "src/tracker/rooms/yunxiao/graph/relation-capability.ts",
         "src/tracker/rooms/yunxiao/graph/write.ts",
         "src/tracker/rooms/yunxiao/index.ts",
         "src/tracker/rooms/yunxiao/issues/counts.ts",
+        "src/tracker/rooms/yunxiao/issues/detail-cache.ts",
         "src/tracker/rooms/yunxiao/issues/idempotency.ts",
         "src/tracker/rooms/yunxiao/issues/maps.ts",
         "src/tracker/rooms/yunxiao/issues/pages.ts",
@@ -14171,6 +14173,7 @@
         "src/tracker/rooms/yunxiao/room/fixes.ts",
         "src/tracker/rooms/yunxiao/room/links.ts",
         "src/tracker/rooms/yunxiao/room/prompts.ts",
+        "src/tracker/rooms/yunxiao/support/bounded-ref-cache.ts",
         "src/tracker/rooms/yunxiao/support/capability-register.ts",
         "src/tracker/rooms/yunxiao/support/read-sources.ts"
       ],
@@ -14196,8 +14199,8 @@
       "unattributed": false,
       "buildOutputOnly": false,
       "completionRecord": true,
-      "expectedAssertions": 62,
-      "reason": "归属来自 文件头 // 门禁归属: 注释（共 36 条）"
+      "expectedAssertions": 68,
+      "reason": "归属来自 文件头 // 门禁归属: 注释（共 39 条）"
     },
     {
       "step": "node tests/verify-1327-freshness-content.ts",
@@ -16953,9 +16956,9 @@
   },
   "coverage": {
     "sourceRoot": "src",
-    "fileCount": 1031,
+    "fileCount": 1034,
     "dirCount": 111,
-    "coveredFileCount": 1031,
+    "coveredFileCount": 1034,
     "ungatedFileCount": 0,
     "ungatedDirCount": 0,
     "dedicatedDirCount": 90,
@@ -17900,9 +17903,11 @@
       "src/tracker/rooms/yunxiao/errors.ts",
       "src/tracker/rooms/yunxiao/graph/membership.ts",
       "src/tracker/rooms/yunxiao/graph/read.ts",
+      "src/tracker/rooms/yunxiao/graph/relation-capability.ts",
       "src/tracker/rooms/yunxiao/graph/write.ts",
       "src/tracker/rooms/yunxiao/index.ts",
       "src/tracker/rooms/yunxiao/issues/counts.ts",
+      "src/tracker/rooms/yunxiao/issues/detail-cache.ts",
       "src/tracker/rooms/yunxiao/issues/idempotency.ts",
       "src/tracker/rooms/yunxiao/issues/maps.ts",
       "src/tracker/rooms/yunxiao/issues/pages.ts",
@@ -17931,6 +17936,7 @@
       "src/tracker/rooms/yunxiao/room/fixes.ts",
       "src/tracker/rooms/yunxiao/room/links.ts",
       "src/tracker/rooms/yunxiao/room/prompts.ts",
+      "src/tracker/rooms/yunxiao/support/bounded-ref-cache.ts",
       "src/tracker/rooms/yunxiao/support/capability-register.ts",
       "src/tracker/rooms/yunxiao/support/read-log.ts",
       "src/tracker/rooms/yunxiao/support/read-sources.ts",

@@ -21,7 +21,7 @@ import { TRACKER_ERROR_STAGE, type DependenciesResult, type TrackerError } from 
 import { PAGINATION } from '../../../contract/pagination.js'
 import { fail } from '../../../kernel/preflight.js'
 import { GITLAB_READ_TIMEOUT_MS, GITLAB_SLOW_READ_TIMEOUT_MS } from '../../../../shared/time-config/src/values.js'
-import { errMsg, failYunxiao } from '../errors.js'
+import { classifyYunxiaoError, errMsg, failYunxiao } from '../errors.js'
 import {
   classifyYunxiaoIssueInput,
   normalizeYunxiaoParentId,
@@ -36,12 +36,20 @@ import {
   toYunxiaoIssueRef,
 } from '../model/normalize.js'
 import { requestWorkitemRelationRecordsList, requestWorkitemsSearch } from '../requests.js'
+import { rememberYunxiaoWorkitemDetail } from '../issues/detail-cache.js'
+import {
+  isYunxiaoDependOnSupported,
+  probeYunxiaoDependOnCapability,
+  type YunxiaoGraphReadOp,
+} from './relation-capability.js'
+import { emitReadDegraded } from '../support/read-log.js'
 import {
   DEFAULT_WORKITEM_CATEGORIES,
   enrichWorkitemListDetails,
   extractRelationWorkitemId,
   fetchRawWorkitem,
   hasMoreYunxiaoPage,
+  hydrateWorkitemDetail,
   resolveProjectRef,
   runWithLimit,
   type CtxLike,
@@ -131,6 +139,17 @@ export async function probeNativeRelationTargets(
   }
 }
 
+/** 将工作项原始记录同时按纯数字票号与小写 26 位 ID 登记到字典中。 */
+export function indexKnownRaw(knownRaw: Map<string, RawBag> | undefined, refId: string, raw: RawBag, explicitKey?: string): string {
+  const k = explicitKey || rememberYunxiaoIssueIdentity(refId, { id: raw['id'], serialNumber: raw['serialNumber'], key: raw['key'] })
+  if (knownRaw) {
+    if (k) knownRaw.set(k, raw)
+    const wid = typeof raw['id'] === 'string' ? raw['id'].trim() : ''
+    if (wid) knownRaw.set(wid.toLowerCase(), raw)
+  }
+  return k
+}
+
 /**
  * 将一组目标工作项标识（纯数字 key 或 26 位 ID）逐张解析并补齐标题与开闭状态。
  * 若某张目标票无法读取，按保守方向（state: 'open'）返回，防止 Wayfinder frontier 误放行。
@@ -150,22 +169,19 @@ export async function resolveIssueRefsWithState(
 
     const cachedRaw = knownByKeyOrId?.get(t) || knownByKeyOrId?.get(t.toLowerCase())
     if (cachedRaw) {
-      const k = rememberYunxiaoIssueIdentity(proj.refId, {
-        id: cachedRaw['id'],
-        serialNumber: cachedRaw['serialNumber'],
-        key: cachedRaw['key'] ?? t,
-      })
-      if (k && !seenKeys.has(k)) {
+      const effectiveRaw = await hydrateWorkitemDetail(opCtx, proj, cachedRaw)
+      const k = indexKnownRaw(knownByKeyOrId, proj.refId, effectiveRaw) || t
+      if (!seenKeys.has(k)) {
         seenKeys.add(k)
-        out.push(toYunxiaoIssueRef(k, cachedRaw))
+        out.push(toYunxiaoIssueRef(k, effectiveRaw))
       }
       continue
     }
 
     const fetched = await fetchRawWorkitem(opCtx, proj, t)
     if (fetched.ok) {
-      knownByKeyOrId?.set(fetched.key, fetched.raw)
-      knownByKeyOrId?.set(fetched.workitemId.toLowerCase(), fetched.raw)
+      rememberYunxiaoWorkitemDetail(proj.refId, fetched.workitemId, fetched.raw)
+      indexKnownRaw(knownByKeyOrId, proj.refId, fetched.raw, fetched.key)
       if (!seenKeys.has(fetched.key)) {
         seenKeys.add(fetched.key)
         out.push(toYunxiaoIssueRef(fetched.key, fetched.raw))
@@ -174,52 +190,57 @@ export async function resolveIssueRefsWithState(
       const fallbackKey = resolveYunxiaoIssueKey(proj.refId, t) || t
       if (!seenKeys.has(fallbackKey)) {
         seenKeys.add(fallbackKey)
-        out.push({
-          key: fallbackKey,
-          title: '#' + fallbackKey,
-          state: STATE.OPEN as State,
-          type: ISSUE_TYPE.ISSUE as IssueType,
-        })
+        out.push({ key: fallbackKey, title: '#' + fallbackKey, state: STATE.OPEN as State, type: ISSUE_TYPE.ISSUE as IssueType })
       }
     }
   }
   return out
 }
 
+/** 列表或单票图谱富化的具名选项。 */
+export interface EnrichGraphOptions {
+  /** 除待富化行之外已读到的搜索摘要（用于复用标题、状态与 26 位 ID 映射）。 */
+  readonly extraKnownRaw?: readonly RawBag[]
+  /** 批量列表读（list / listSubIssues）置 true：单条 DEPEND_ON 探测临时失败时降级到正文 DSH-BLOCKED-BY 而不炸毁整表。 */
+  readonly degradeOnProbeError?: boolean
+  /** 读路径操作名（与 support/read-log.ts 白名单对齐）；仅在显式提供时写入 read.degraded 日志。 */
+  readonly readOp?: YunxiaoGraphReadOp
+}
+
 /**
  * 为已归一化的工作项列表或单票补齐冷缓存下的原生 parentKey、合并原生 DEPEND_ON 记录并富化 blockedBy 的标题与开闭状态。
- * 原生父票或依赖关系读不出来时向上抛出，让公共读操作明确失败，避免把未知关系当成“没有”而误放行 frontier。
+ * 原生父票读不出来时向上抛出；DEPEND_ON 探测失败在单票读（默认）下抛出，在批量列表读（degradeOnProbeError: true）下按真实 readOp 记降级日志并回退正文 DSH-BLOCKED-BY。
  */
 export async function enrichYunxiaoIssuesGraph(
   opCtx: CtxLike | null | undefined,
   proj: ResolvedProjectRef,
   rawRows: readonly RawBag[],
   issues: Issue[],
+  options?: EnrichGraphOptions,
 ): Promise<Issue[]> {
   if (issues.length === 0) return issues
+  const degradeOnProbeError = Boolean(options?.degradeOnProbeError)
+  const readOp = options?.readOp
   const knownRaw = new Map<string, RawBag>()
+  for (const r of options?.extraKnownRaw || []) {
+    if (r && typeof r === 'object') indexKnownRaw(knownRaw, proj.refId, r)
+  }
   for (let i = 0; i < rawRows.length; i++) {
-    const r = rawRows[i]
-    const iss = issues[i]
-    if (iss?.key) knownRaw.set(iss.key, r)
-    const wid = typeof r['id'] === 'string' ? r['id'].trim() : ''
-    if (wid) knownRaw.set(wid.toLowerCase(), r)
+    indexKnownRaw(knownRaw, proj.refId, rawRows[i], issues[i]?.key)
   }
 
   // 1) 原生 parentId 优先于正文标记：冷缓存下必须补查父票；补查失败时向上抛出，不能把未知父票当成根票。
   for (let i = 0; i < issues.length; i++) {
     const iss = issues[i]
     const r = rawRows[i]
-    if (!iss || !r) continue
-    const normParentId = normalizeYunxiaoParentId(r['parentId'])
+    const normParentId = iss && r ? normalizeYunxiaoParentId(r['parentId']) : null
     if (!normParentId) continue
     let pk = resolveYunxiaoIssueKey(proj.refId, normParentId) || ''
     if (!pk) {
       const fetchedParent = await fetchRawWorkitem(opCtx, proj, normParentId)
       if (!fetchedParent.ok) throw fetchedParent.error
       pk = fetchedParent.key
-      knownRaw.set(fetchedParent.key, fetchedParent.raw)
-      knownRaw.set(fetchedParent.workitemId.toLowerCase(), fetchedParent.raw)
+      indexKnownRaw(knownRaw, proj.refId, fetchedParent.raw, fetchedParent.key)
     }
     if (pk) iss.parentKey = pk
   }
@@ -231,13 +252,25 @@ export async function enrichYunxiaoIssuesGraph(
     const wid = (typeof r['id'] === 'string' && r['id'].trim()) || resolveYunxiaoWorkitemId(proj.refId, iss.key) || ''
     let nativeTargets: string[] = []
     if (wid) {
-      const probe = await probeNativeRelationTargets(opCtx, proj, wid, 'DEPEND_ON')
-      if (probe.probeFailed) throw probe.error || new Error('原生 DEPEND_ON 关系读取失败')
-      nativeTargets = probe.targetIds
+      const capability = await probeYunxiaoDependOnCapability(opCtx, proj, r, readOp)
+      if (capability === 'allowed' || (capability === 'uncertain' && !degradeOnProbeError)) {
+        const probeStart = Date.now()
+        const probe = await probeNativeRelationTargets(opCtx, proj, wid, 'DEPEND_ON')
+        if (probe.probeFailed) {
+          if (degradeOnProbeError) {
+            if (readOp) {
+              emitReadDegraded(opCtx, readOp, readOp + ':transport', Date.now() - probeStart, classifyYunxiaoError(probe.error).kind)
+            }
+          } else {
+            throw probe.error || new Error('原生 DEPEND_ON 关系读取失败')
+          }
+        } else {
+          nativeTargets = probe.targetIds
+        }
+      }
     }
-    const bodyTargets = (iss.blockedBy || []).map((b) => b.key).filter(Boolean)
     const combined = [...nativeTargets]
-    for (const bt of bodyTargets) {
+    for (const bt of (iss.blockedBy || []).map((b) => b.key)) {
       if (bt && !combined.includes(bt)) combined.push(bt)
     }
     if (combined.length > 0) {
@@ -249,7 +282,7 @@ export async function enrichYunxiaoIssuesGraph(
 
 /**
  * 跨页拉取项目内工作项快照并构建已知票面字典（key/id -> RawBag）与阻塞邻接表（key -> blockerKeys[]）。
- * 同时用于 getDependencies 反向推导 blocking 边与 setBlockedBy 写前图环检测。
+ * 供 getDependencies 反向推导 blocking 边使用（setBlockedBy 的写前环检已改为从目标阻塞项出发做局部 BFS）。
  */
 export async function scanProjectBlockingSnapshot(
   opCtx: CtxLike | null | undefined,
@@ -296,11 +329,8 @@ export async function scanProjectBlockingSnapshot(
       const issue = issues[i]
       const r = allEnriched[i]
       if (!issue.key) continue
-      knownRaw.set(issue.key, r)
-      const wid = typeof r['id'] === 'string' ? r['id'].trim() : ''
-      if (wid) knownRaw.set(wid.toLowerCase(), r)
-      const blockers = (issue.blockedBy || []).map((b) => b.key).filter(Boolean)
-      blockedByMap.set(issue.key, blockers)
+      indexKnownRaw(knownRaw, proj.refId, r, issue.key)
+      blockedByMap.set(issue.key, (issue.blockedBy || []).map((b) => b.key).filter(Boolean))
     }
   } catch {
     complete = false
@@ -344,7 +374,10 @@ export async function getDependencies(
     const selfKey = selfFetched.key
     const selfId = selfFetched.workitemId
 
-    const nativeDependOn = await probeNativeRelationTargets(effective, proj, selfId, 'DEPEND_ON')
+    const dependOnSupported = await isYunxiaoDependOnSupported(effective, proj, selfFetched.raw)
+    const nativeDependOn = dependOnSupported
+      ? await probeNativeRelationTargets(effective, proj, selfId, 'DEPEND_ON')
+      : { targetIds: [] as string[], probeFailed: false }
     const bodyBlockers = parseBlockedByFallback(bodyOfWorkitem(selfFetched.raw)) || []
     const combinedBlockerTargets: string[] = [...nativeDependOn.targetIds]
     for (const bk of bodyBlockers) {
@@ -352,8 +385,7 @@ export async function getDependencies(
     }
 
     const snapshot = await scanProjectBlockingSnapshot(effective, proj, repo)
-    snapshot.knownRaw.set(selfKey, selfFetched.raw)
-    snapshot.knownRaw.set(selfId.toLowerCase(), selfFetched.raw)
+    indexKnownRaw(snapshot.knownRaw, proj.refId, selfFetched.raw, selfKey)
 
     const blockedBy = await resolveIssueRefsWithState(effective, proj, combinedBlockerTargets, snapshot.knownRaw)
 

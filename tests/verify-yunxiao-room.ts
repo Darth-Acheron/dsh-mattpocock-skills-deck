@@ -10,10 +10,12 @@
  * 门禁归属: src/tracker/rooms/yunxiao/room/links.ts
  * 门禁归属: src/tracker/rooms/yunxiao/room/prompts.ts
  * 门禁归属: src/tracker/rooms/yunxiao/room/fixes.ts
+ * 门禁归属: src/tracker/rooms/yunxiao/support/bounded-ref-cache.ts
  * 门禁归属: src/tracker/rooms/yunxiao/support/capability-register.ts
  * 门禁归属: src/tracker/rooms/yunxiao/support/read-sources.ts
  * 门禁归属: src/tracker/rooms/yunxiao/model/normalize.ts
  * 门禁归属: src/tracker/rooms/yunxiao/issues/shared.ts
+ * 门禁归属: src/tracker/rooms/yunxiao/issues/detail-cache.ts
  * 门禁归属: src/tracker/rooms/yunxiao/issues/idempotency.ts
  * 门禁归属: src/tracker/rooms/yunxiao/issues/read.ts
  * 门禁归属: src/tracker/rooms/yunxiao/issues/write.ts
@@ -26,6 +28,7 @@
  * 门禁归属: src/tracker/rooms/yunxiao/labels/list.ts
  * 门禁归属: src/tracker/rooms/yunxiao/labels/colors.ts
  * 门禁归属: src/tracker/rooms/yunxiao/graph/read.ts
+ * 门禁归属: src/tracker/rooms/yunxiao/graph/relation-capability.ts
  * 门禁归属: src/tracker/rooms/yunxiao/graph/write.ts
  * 门禁归属: src/tracker/rooms/yunxiao/graph/membership.ts
  * 门禁归属: src/tracker/rooms/yunxiao/project/init-project.ts
@@ -1233,7 +1236,7 @@ async function main(): Promise<void> {
       { nativeParentPreferred, unknownParent },
     )
 
-    // 6.5 listPage 在冷缓存下同样执行图谱富化（补齐 26 位原生 parentId 的父票号），且 listIssues 在分页头明确 xPage=1/xTotalPages=1 的满页结果下不误报 truncated:true
+    // 6.5 listPage 在冷缓存下通过同页身份登记零开销解析原生 parentId，且 listIssues 在分页头明确 xPage=1/xTotalPages=1 的满页结果下不误报 truncated:true
     workitem4.parentId = workitem2.id
     markersMod.clearYunxiaoIssueKeyCache()
     const coldPageRes = await backend.listPage(repoRef, undefined, { limit: 4 }, readCtx)
@@ -1265,7 +1268,7 @@ async function main(): Promise<void> {
         fullSinglePageList.ok === true &&
         fullSinglePageList.data.length === 100 &&
         fullSinglePageList.truncated !== true,
-      '6.5 listPage 在冷缓存下自动富化原生 parentKey 与依赖图谱，且 listIssues 在明确末页（xPage=1,xTotalPages=1）满 100 条时不误报 truncated',
+      '6.5 listPage 在冷缓存下通过同页身份登记解析原生 parentKey，且 listIssues 在明确末页（xPage=1,xTotalPages=1）满 100 条时不误报 truncated',
       { item4ParentKey: item4InColdPage?.parentKey, truncated: fullSinglePageList.truncated },
     )
 
@@ -4081,6 +4084,1153 @@ repositoryId: "7360166"`,
         liveWriteCalls >= 3,
       '12.5 yunxiao-sandbox.mts 受 YUNXIAO_LIVE_VERIFY=1 严格门控：未设置时安全跳过（exit 0），开启时完整执行 preflight、权限核验与沙箱工作项生命周期冒烟',
       { skippedRun, liveRun, liveWriteCalls },
+    )
+  }
+
+  console.log('\n== Slice 13：云效工作项列表与关系图谱性能优化回归（前置过滤、详情缓存与全写路径失效、DEPEND_ON 矩阵能力缓存、薄行分页、局部环检与四项隐藏标记不变量） ==')
+  {
+    markersMod.clearYunxiaoIssueKeyCache()
+    repoIdModelMod.clearLearnedYunxiaoContexts()
+    const backend = roomMod.createYunxiaoBackend({} as any)
+    const prefilterRepoRef = {
+      backend: 'yunxiao',
+      refId: '654321098765432109876543/p0n1perfproj00000000000001',
+      name: 'YunxiaoPrefilterProj',
+      url: 'https://devops.aliyun.com/projex/project/p0n1perfproj00000000000001',
+    }
+    const prefilterYaml = [
+      'organizationId: 654321098765432109876543',
+      'projectId: p0n1perfproj00000000000001',
+      'customCode: PERF',
+    ].join('\n')
+
+    // 13.1 列表富化前置过滤与子票跳过无关原生父票：
+    //      50 张已关闭历史票（其中 20 张原生 parentId 指向其他父票）+ 5 张开放票，
+    //      list({ state: 'open' }) 只对 5 张开放票拉取详情；listSubIssues 跳过原生 parentId 指向其他父票的行。
+    const mapParentId = 'aa000000000000000000000051'
+    const otherParentId = 'aa000000000000000000000050'
+    const closedHistoryItems: any[] = Array.from({ length: 50 }, (_, idx) => {
+      const n = idx + 1
+      return {
+        id: 'aa' + String(n).padStart(24, '0'),
+        serialNumber: 'PERF-' + String(n),
+        subject: '已关闭历史票 #' + String(n),
+        description: n === 1 ? '<!-- DSH-ISSUE-KIND: spec -->\n# Closed Spec #1\n' : '# Closed #' + String(n) + '\n',
+        formatType: 'MARKDOWN',
+        statusStageId: '4',
+        parentId: n <= 20 ? otherParentId : null,
+        labels: [],
+        assignedTo: { id: 'u1', name: 'BryanShao' },
+        workitemType: { id: 'wt-task-prefilter', name: '任务' },
+        gmtCreate: 1788800000000 + n * 1000,
+        gmtModified: 1788800000000 + n * 1000,
+      }
+    })
+    const openActiveItems: any[] = [
+      {
+        id: mapParentId,
+        serialNumber: 'PERF-51',
+        subject: '探索地图 51',
+        description: '<!-- DSH-ASSIGNEES: lead -->\n# Map 51\n',
+        formatType: 'MARKDOWN',
+        statusStageId: '1',
+        parentId: null,
+        labels: [{ id: 'lbl-map', name: 'wayfinder:map', color: '#8B5CF6' }],
+        assignedTo: { id: 'u1', name: 'BryanShao' },
+        workitemType: { id: 'wt-req-prefilter', name: '需求' },
+        gmtCreate: 1788800051000,
+        gmtModified: 1788800051000,
+      },
+      {
+        id: 'aa000000000000000000000052',
+        serialNumber: 'PERF-52',
+        subject: '规格票 52',
+        description: '<!-- DSH-ISSUE-KIND: spec -->\n# Spec 52\n',
+        formatType: 'MARKDOWN',
+        statusStageId: '2',
+        parentId: mapParentId,
+        labels: [],
+        assignedTo: { id: 'u1', name: 'BryanShao' },
+        workitemType: { id: 'wt-req-prefilter', name: '需求' },
+        gmtCreate: 1788800052000,
+        gmtModified: 1788800052000,
+      },
+      {
+        id: 'aa000000000000000000000053',
+        serialNumber: 'PERF-53',
+        subject: '正文父票回退 Bug 53',
+        description: '<!-- DSH-PARENT: 51 -->\n# Bug 53\n',
+        formatType: 'MARKDOWN',
+        statusStageId: '1',
+        parentId: null,
+        labels: [{ id: 'lbl-bug', name: 'bug', color: '#D73A4A' }],
+        assignedTo: { id: 'u1', name: 'BryanShao' },
+        workitemType: { id: 'wt-bug-prefilter', name: '缺陷' },
+        gmtCreate: 1788800053000,
+        gmtModified: 1788800053000,
+      },
+      {
+        id: 'aa000000000000000000000054',
+        serialNumber: 'PERF-54',
+        subject: '正文阻塞回退工单 54',
+        description: '<!-- DSH-BLOCKED-BY: 1 -->\nBlocked by: #1\n# Task 54\n',
+        formatType: 'MARKDOWN',
+        statusStageId: '1',
+        parentId: mapParentId,
+        labels: [],
+        assignedTo: { id: 'u1', name: 'BryanShao' },
+        workitemType: { id: 'wt-task-prefilter', name: '任务' },
+        gmtCreate: 1788800054000,
+        gmtModified: 1788800054000,
+      },
+      {
+        id: 'aa000000000000000000000055',
+        serialNumber: 'PERF-55',
+        subject: '未认领工单 55',
+        description: '# Task 55\n',
+        formatType: 'MARKDOWN',
+        statusStageId: '1',
+        parentId: otherParentId,
+        labels: [],
+        assignedTo: { id: 'u1', name: 'BryanShao' },
+        workitemType: { id: 'wt-task-prefilter', name: '任务' },
+        gmtCreate: 1788800055000,
+        gmtModified: 1788800055000,
+      },
+    ]
+    const allPrefilterItems = [...closedHistoryItems, ...openActiveItems]
+    const prefilterStore = new Map<string, any>()
+    for (const it of allPrefilterItems) {
+      prefilterStore.set(it.id, it)
+      prefilterStore.set(it.serialNumber, it)
+    }
+    const prefilterGetCalls: string[] = []
+    const prefilterCtx: any = {
+      cwd: '/ws-perf-prefilter',
+      platform: {
+        fs: makeFakeFs({ 'docs/agents/yunxiao.yaml': prefilterYaml }),
+        env: makeFakeEnv({ YUNXIAO_TOKEN: 'pt-validtoken12345678' }),
+      },
+      fetch: async (input: string | URL) => {
+        const u = String(input)
+        if (u.endsWith('/workitems:search')) {
+          const summaries = allPrefilterItems.map((it) => ({ ...it, description: undefined, formatType: null }))
+          return new Response(JSON.stringify(summaries), {
+            status: 200,
+            headers: { 'x-page': '1', 'x-per-page': '100', 'x-total': String(summaries.length), 'x-total-pages': '1' },
+          })
+        }
+        if (u.includes('/relationWorkitemTypes?relationType=DEPEND_ON')) {
+          return new Response(JSON.stringify([]), { status: 200 })
+        }
+        if (u.includes('/relationRecords')) {
+          return new Response(JSON.stringify([]), { status: 200 })
+        }
+        const wiMatch = u.match(/\/workitems\/([^/?]+)$/)
+        if (wiMatch) {
+          const key = decodeURIComponent(wiMatch[1])
+          prefilterGetCalls.push(key)
+          const found = prefilterStore.get(key)
+          if (!found) return new Response('{}', { status: 404 })
+          return new Response(JSON.stringify(found), { status: 200 })
+        }
+        return new Response('unexpected: ' + u, { status: 500 })
+      },
+    }
+
+    const openListResult = await backend.list(prefilterRepoRef, { state: 'open' }, prefilterCtx)
+    const openListGetCalls = [...prefilterGetCalls]
+    const expectedFetchedIds = new Set([...openActiveItems.map((it) => it.id), closedHistoryItems[0].id])
+    const onlyOpenAndReferencedBlockerFetched =
+      openListGetCalls.length === 6 && openListGetCalls.every((id) => expectedFetchedIds.has(id))
+
+    prefilterGetCalls.length = 0
+    const subIssuesResult = await backend.listSubIssues(prefilterRepoRef, '51', {}, prefilterCtx)
+    const foreignParentIds = new Set(allPrefilterItems.filter((it) => it.parentId === otherParentId).map((it) => it.id))
+    const fetchedAnyForeignParentItem = prefilterGetCalls.some((id) => foreignParentIds.has(id))
+    const returnedSubKeys = subIssuesResult.ok ? subIssuesResult.data.items.map((i: any) => i.key).sort() : []
+    check(
+      openListResult.ok === true &&
+        openListResult.data.length === 5 &&
+        onlyOpenAndReferencedBlockerFetched &&
+        subIssuesResult.ok === true &&
+        !fetchedAnyForeignParentItem &&
+        returnedSubKeys.join(',') === '52,53,54',
+      '13.1 富化前置过滤：list({ state: "open" }) 仅拉取开放票及被引用的阻塞方详情（49 张无关已关闭票 0 次拉取），listSubIssues 跳过原生 parentId 指向其他父票的工作项',
+      { openListGetCount: openListGetCalls.length, fetchedAnyForeignParentItem, returnedSubKeys },
+    )
+
+    // 13.2 详情 LRU 缓存、缺失 gmtModified 拒命中、以及全部写路径即时失效（含部分失败场景）
+    const cacheRepoRef = {
+      backend: 'yunxiao',
+      refId: '654321098765432109876543/p0n2cacheproj0000000000001',
+      name: 'YunxiaoCacheProj',
+      url: 'https://devops.aliyun.com/projex/project/p0n2cacheproj0000000000001',
+    }
+    const cacheYaml = [
+      'organizationId: 654321098765432109876543',
+      'projectId: p0n2cacheproj0000000000001',
+      'customCode: CACHE',
+    ].join('\n')
+    const cacheItems: any[] = [
+      {
+        id: 'bb000000000000000000000001',
+        serialNumber: 'CACHE-1',
+        subject: '缓存测试票 1',
+        description: '<!-- DSH-ISSUE-KIND: spec -->\n# Spec v1\n',
+        formatType: 'MARKDOWN',
+        statusStageId: '1',
+        parentId: null,
+        labels: [],
+        assignedTo: { id: 'u1', name: 'BryanShao' },
+        workitemType: { id: 'wt-req-cache', name: '需求' },
+        gmtCreate: 1788900001000,
+        gmtModified: 1788900001000,
+      },
+      {
+        id: 'bb000000000000000000000002',
+        serialNumber: 'CACHE-2',
+        subject: '缺 gmtModified 测试票 2',
+        description: '<!-- DSH-ASSIGNEES: alice -->\n# Task 2\n',
+        formatType: 'MARKDOWN',
+        statusStageId: '1',
+        parentId: null,
+        labels: [],
+        assignedTo: { id: 'u1', name: 'BryanShao' },
+        workitemType: { id: 'wt-task-cache', name: '任务' },
+        gmtCreate: 1788900002000,
+      },
+      {
+        id: 'bb000000000000000000000003',
+        serialNumber: 'CACHE-3',
+        subject: '单票回填测试票 3',
+        description: '# Task 3\n',
+        formatType: 'MARKDOWN',
+        statusStageId: '1',
+        parentId: null,
+        labels: [],
+        assignedTo: { id: 'u1', name: 'BryanShao' },
+        workitemType: { id: 'wt-task-cache', name: '任务' },
+        gmtCreate: 1788900003000,
+        gmtModified: 1788900003000,
+      },
+      {
+        id: 'bb000000000000000000000004',
+        serialNumber: 'CACHE-4',
+        subject: '空正文缓存测试票 4',
+        description: null,
+        formatType: null,
+        statusStageId: '1',
+        parentId: null,
+        labels: [],
+        assignedTo: { id: 'u1', name: 'BryanShao' },
+        workitemType: { id: 'wt-task-cache', name: '任务' },
+        gmtCreate: 1788900004000,
+        gmtModified: 1788900004000,
+      },
+    ]
+    const cacheStore = new Map<string, any>()
+    for (const it of cacheItems) {
+      cacheStore.set(it.id, it)
+      cacheStore.set(it.serialNumber, it)
+    }
+    const cacheGetCalls: string[] = []
+    let failParentRelationPost = false
+    const cacheCtx: any = {
+      cwd: '/ws-perf-cache',
+      platform: {
+        fs: makeFakeFs({ 'docs/agents/yunxiao.yaml': cacheYaml }),
+        env: makeFakeEnv({ YUNXIAO_TOKEN: 'pt-validtoken12345678' }),
+      },
+      fetch: async (input: string | URL, init?: RequestInit) => {
+        const u = String(input)
+        const method = String(init?.method || 'GET').toUpperCase()
+        if (u.endsWith('/workitems:search')) {
+          const summaries = cacheItems.map((it) => ({ ...it, description: undefined, formatType: null }))
+          return new Response(JSON.stringify(summaries), {
+            status: 200,
+            headers: { 'x-page': '1', 'x-per-page': '100', 'x-total': String(summaries.length), 'x-total-pages': '1' },
+          })
+        }
+        if (u.endsWith('/platform/user')) {
+          return new Response(JSON.stringify({ id: 'u1', name: 'BryanShao', username: 'BryanShao' }), { status: 200 })
+        }
+        if (u.includes('/members')) {
+          return new Response(JSON.stringify([{ userId: 'u-alice', name: 'alice', username: 'alice' }]), { status: 200 })
+        }
+        if (u.includes('/workflows') || u.endsWith('/workflow')) {
+          return new Response(
+            JSON.stringify({
+              statuses: [
+                { id: '100005', statusStageId: '1', name: '待处理' },
+                { id: '100014', statusStageId: '4', name: '已完成' },
+              ],
+            }),
+            { status: 200 },
+          )
+        }
+        if (u.includes('/fields')) {
+          return new Response(JSON.stringify([{ id: 'labels', identifier: 'labels', className: 'tag' }]), { status: 200 })
+        }
+        if (u.includes('/labels')) {
+          return new Response(JSON.stringify([{ id: 'lbl-bug-1', name: 'bug', color: '#D73A4A' }]), { status: 200 })
+        }
+        if (u.includes('/relationWorkitemTypes?relationType=DEPEND_ON')) {
+          return new Response(JSON.stringify([]), { status: 200 })
+        }
+        if (u.includes('/relationRecords') && method === 'POST') {
+          const payload = JSON.parse(String(init?.body || '{}'))
+          if (failParentRelationPost && payload.relationType === 'PARENT') {
+            return new Response('simulated 503 after description update', { status: 503 })
+          }
+          return new Response(JSON.stringify({ ok: true }), { status: 200 })
+        }
+        if (u.includes('/relationRecords') || u.includes('/comments')) {
+          return new Response(JSON.stringify([]), { status: 200 })
+        }
+        const wiMatch = u.match(/\/workitems\/([^/?]+)$/)
+        if (wiMatch) {
+          const key = decodeURIComponent(wiMatch[1])
+          const found = cacheStore.get(key)
+          if (!found) return new Response('{}', { status: 404 })
+          if (method === 'PUT') {
+            const payload = JSON.parse(String(init?.body || '{}'))
+            if (typeof payload.description === 'string') found.description = payload.description
+            if (typeof payload.subject === 'string') found.subject = payload.subject
+            if (payload.status === '100014') found.statusStageId = '4'
+            if (payload.status === '100005') found.statusStageId = '1'
+            if (Array.isArray(payload.labels)) {
+              found.labels = payload.labels.map((id: string) => ({ id, name: 'bug', color: '#D73A4A' }))
+            }
+            return new Response(JSON.stringify(found), { status: 200 })
+          }
+          cacheGetCalls.push(found.id)
+          return new Response(JSON.stringify(found), { status: 200 })
+        }
+        return new Response('unexpected: ' + u, { status: 500 })
+      },
+    }
+
+    const item1Id = 'bb000000000000000000000001'
+    const item2Id = 'bb000000000000000000000002'
+    const item3Id = 'bb000000000000000000000003'
+    const item4Id = 'bb000000000000000000000004'
+    // 1) 单票 get 回填 #3，随后首次 list 跳过 #3 并拉取 #1/#2/#4（含 description: null 空正文票）；
+    //    二次 list 命中 #1/#3/#4（含空正文票），仅重拉缺 gmtModified 的 #2
+    const singleBackfillRes = await backend.get(cacheRepoRef, '3', {}, cacheCtx)
+    cacheGetCalls.length = 0
+    const firstListRes = await backend.list(cacheRepoRef, { state: 'open' }, cacheCtx)
+    const firstListCalls = [...cacheGetCalls]
+    cacheGetCalls.length = 0
+    const secondListRes = await backend.list(cacheRepoRef, { state: 'open' }, cacheCtx)
+    const secondListCalls = [...cacheGetCalls]
+    // 2) gmtModified 变化触发重拉
+    cacheItems[0].gmtModified = 1788900099000
+    cacheGetCalls.length = 0
+    const afterTimestampChangeRes = await backend.list(cacheRepoRef, { state: 'open' }, cacheCtx)
+    const afterTimestampChangeCalls = [...cacheGetCalls]
+    // 3) 依次验证 7 条写路径在不改 gmtModified 时均即时失效 #1 缓存
+    const writeInvalidationHits: Record<string, boolean> = {}
+    const verifyInvalidatedAfter = async (label: string, stateFilter: 'open' | 'closed', op: () => Promise<any>) => {
+      const opRes = await op()
+      cacheGetCalls.length = 0
+      const listRes = await backend.list(cacheRepoRef, { state: stateFilter }, cacheCtx)
+      writeInvalidationHits[label] =
+        (label === 'setParentPartialFail' ? opRes.ok === false : opRes.ok === true) &&
+        listRes.ok === true &&
+        cacheGetCalls.includes(item1Id)
+      return listRes
+    }
+    const listAfterUpdate = await verifyInvalidatedAfter('update', 'open', () =>
+      backend.update(cacheRepoRef, '1', { body: '<!-- DSH-ISSUE-KIND: spec -->\n# Spec v2\n' }, cacheCtx),
+    )
+    await verifyInvalidatedAfter('close', 'closed', () => backend.close(cacheRepoRef, '1', {}, cacheCtx))
+    await verifyInvalidatedAfter('reopen', 'open', () => backend.reopen(cacheRepoRef, '1', cacheCtx))
+    await verifyInvalidatedAfter('setLabels', 'open', () => backend.setLabels(cacheRepoRef, '1', ['bug'], {}, cacheCtx))
+    await verifyInvalidatedAfter('setAssignees', 'open', () => backend.setAssignees(cacheRepoRef, '1', ['alice'], {}, cacheCtx))
+    await verifyInvalidatedAfter('setBlockedBy', 'open', () => backend.setBlockedBy(cacheRepoRef, '1', ['3'], {}, cacheCtx))
+    failParentRelationPost = true
+    const listAfterPartialParentFail = await verifyInvalidatedAfter('setParentPartialFail', 'open', () =>
+      backend.setParent(cacheRepoRef, '1', '3', {}, cacheCtx),
+    )
+    failParentRelationPost = false
+
+    const item1AfterUpdate = listAfterUpdate.ok ? listAfterUpdate.data.find((i: any) => i.key === '1') : null
+    const item1AfterPartialFail = listAfterPartialParentFail.ok
+      ? listAfterPartialParentFail.data.find((i: any) => i.key === '1')
+      : null
+    const allWritePathsInvalidated = Object.values(writeInvalidationHits).every(Boolean)
+    check(
+      singleBackfillRes.ok === true &&
+        firstListRes.ok === true &&
+        firstListCalls.length === 3 &&
+        !firstListCalls.includes(item3Id) &&
+        firstListCalls.includes(item4Id) &&
+        secondListRes.ok === true &&
+        secondListCalls.length === 1 &&
+        secondListCalls[0] === item2Id &&
+        afterTimestampChangeRes.ok === true &&
+        afterTimestampChangeCalls.includes(item1Id) &&
+        allWritePathsInvalidated &&
+        Boolean(item1AfterUpdate?.body?.includes('# Spec v2')) &&
+        item1AfterUpdate?.type === 'spec' &&
+        item1AfterPartialFail?.parentKey === '3',
+      '13.2 详情 LRU 缓存与全写路径失效：get 回填、空正文工作项入缓存、gmtModified 一致零重拉、缺时间戳拒命中，update/close/reopen/setLabels/setAssignees/setBlockedBy 及 setParent 部分失败均即时失效旧缓存',
+      { firstListCalls, secondListCalls, afterTimestampChangeCalls, writeInvalidationHits, parentAfterPartialFail: item1AfterPartialFail?.parentKey },
+    )
+
+    // 13.3 按 (refId, workitemTypeId) 缓存 DEPEND_ON 关系矩阵能力：
+    //   (a) 默认禁用项目返回 [] -> 并发列表仅探 1 次/类型、0 次 ListWorkitemRelationRecords(DEPEND_ON)，正文 DSH-BLOCKED-BY 仍富化；
+    //   (b) 开启原生 DEPEND_ON 项目返回非空数组 -> 正常探测并保留原生 + 正文双源合并；
+    //   (c) 写路径 setBlockedBy 遇 400 矩阵约束回退时同步写入能力缓存，后续 list 跳过无效 DEPEND_ON 探测；
+    //   (d) 能力探测遇 503 临时故障时列表不炸毁整表，记录白名单降级日志并优雅降级到正文阻塞标记，不污染缓存，上游恢复后重新探测。
+    const matrixOffRef = {
+      backend: 'yunxiao',
+      refId: '654321098765432109876543/p0n3matrixoff0000000000001',
+      name: 'MatrixOffProj',
+      url: 'https://devops.aliyun.com/projex/project/p0n3matrixoff0000000000001',
+    }
+    const matrixOffYaml = [
+      'organizationId: 654321098765432109876543',
+      'projectId: p0n3matrixoff0000000000001',
+      'customCode: MOFF',
+    ].join('\n')
+    const matrixOffItems: any[] = [
+      {
+        id: 'cc000000000000000000000001',
+        serialNumber: 'MOFF-1',
+        subject: '前置任务 1',
+        description: '# Task 1\n',
+        formatType: 'MARKDOWN',
+        statusStageId: '1',
+        parentId: null,
+        labels: [],
+        workitemType: { id: 'wt-task-moff', name: '任务' },
+        gmtCreate: 1789000001000,
+        gmtModified: 1789000001000,
+      },
+      {
+        id: 'cc000000000000000000000002',
+        serialNumber: 'MOFF-2',
+        subject: '受阻任务 2',
+        description: '<!-- DSH-BLOCKED-BY: 1 -->\nBlocked by: #1\n# Task 2\n',
+        formatType: 'MARKDOWN',
+        statusStageId: '1',
+        parentId: null,
+        labels: [],
+        workitemType: { id: 'wt-task-moff', name: '任务' },
+        gmtCreate: 1789000002000,
+        gmtModified: 1789000002000,
+      },
+      {
+        id: 'cc000000000000000000000003',
+        serialNumber: 'MOFF-3',
+        subject: '任务 3',
+        description: '# Task 3\n',
+        formatType: 'MARKDOWN',
+        statusStageId: '1',
+        parentId: null,
+        labels: [],
+        workitemType: { id: 'wt-task-moff', name: '任务' },
+        gmtCreate: 1789000003000,
+        gmtModified: 1789000003000,
+      },
+    ]
+    const matrixOffStore = new Map<string, any>(matrixOffItems.map((it) => [it.id, it]))
+    let matrixOffRelTypeCalls = 0
+    let matrixOffDependOnRecordCalls = 0
+    const matrixOffCtx: any = {
+      cwd: '/ws-perf-matrix-off',
+      platform: {
+        fs: makeFakeFs({ 'docs/agents/yunxiao.yaml': matrixOffYaml }),
+        env: makeFakeEnv({ YUNXIAO_TOKEN: 'pt-validtoken12345678' }),
+      },
+      fetch: async (input: string | URL) => {
+        const u = String(input)
+        if (u.endsWith('/workitems:search')) {
+          return new Response(JSON.stringify(matrixOffItems.map((it) => ({ ...it, description: undefined }))), {
+            status: 200,
+            headers: { 'x-page': '1', 'x-per-page': '100', 'x-total': '3', 'x-total-pages': '1' },
+          })
+        }
+        if (u.includes('/relationWorkitemTypes?relationType=DEPEND_ON')) {
+          matrixOffRelTypeCalls += 1
+          return new Response(JSON.stringify([]), { status: 200 })
+        }
+        if (u.includes('/relationRecords') && u.includes('relationType=DEPEND_ON')) {
+          matrixOffDependOnRecordCalls += 1
+          return new Response(JSON.stringify([]), { status: 200 })
+        }
+        const wiMatch = u.match(/\/workitems\/([^/?]+)$/)
+        if (wiMatch) {
+          const found = matrixOffStore.get(decodeURIComponent(wiMatch[1]))
+          return found ? new Response(JSON.stringify(found), { status: 200 }) : new Response('{}', { status: 404 })
+        }
+        return new Response('unexpected: ' + u, { status: 500 })
+      },
+    }
+
+    const matrixOffListFirst = await backend.list(matrixOffRef, { state: 'open' }, matrixOffCtx)
+    const matrixOffListSecond = await backend.list(matrixOffRef, { state: 'open' }, matrixOffCtx)
+    const matrixOffTask2 = matrixOffListFirst.ok ? matrixOffListFirst.data.find((i: any) => i.key === '2') : null
+
+    // (b) 开启原生 DEPEND_ON 的企业：保留双源合并（原生 #1 + 正文 #3）
+    const matrixOnRef = {
+      backend: 'yunxiao',
+      refId: '654321098765432109876543/p0n3matrixon00000000000001',
+      name: 'MatrixOnProj',
+      url: 'https://devops.aliyun.com/projex/project/p0n3matrixon00000000000001',
+    }
+    const matrixOnYaml = [
+      'organizationId: 654321098765432109876543',
+      'projectId: p0n3matrixon00000000000001',
+      'customCode: MON',
+    ].join('\n')
+    const matrixOnItems: any[] = [
+      {
+        id: 'dd000000000000000000000001',
+        serialNumber: 'MON-1',
+        subject: '原生前置 1',
+        description: '# 1\n',
+        formatType: 'MARKDOWN',
+        statusStageId: '1',
+        parentId: null,
+        labels: [],
+        workitemType: { id: 'wt-task-mon', name: '任务' },
+        gmtCreate: 1789000011000,
+        gmtModified: 1789000011000,
+      },
+      {
+        id: 'dd000000000000000000000002',
+        serialNumber: 'MON-2',
+        subject: '双源受阻 2',
+        description: '<!-- DSH-BLOCKED-BY: 3 -->\nBlocked by: #3\n# 2\n',
+        formatType: 'MARKDOWN',
+        statusStageId: '1',
+        parentId: null,
+        labels: [],
+        workitemType: { id: 'wt-task-mon', name: '任务' },
+        gmtCreate: 1789000012000,
+        gmtModified: 1789000012000,
+      },
+      {
+        id: 'dd000000000000000000000003',
+        serialNumber: 'MON-3',
+        subject: '正文前置 3',
+        description: '# 3\n',
+        formatType: 'MARKDOWN',
+        statusStageId: '4',
+        parentId: null,
+        labels: [],
+        workitemType: { id: 'wt-task-mon', name: '任务' },
+        gmtCreate: 1789000013000,
+        gmtModified: 1789000013000,
+      },
+    ]
+    const matrixOnStore = new Map<string, any>(matrixOnItems.map((it) => [it.id, it]))
+    let matrixOnDependOnRecordCalls = 0
+    let failMatrixOnSingleRecord = false
+    const matrixOnDegradedEvents: Array<{ level: string; event: string; fields: any }> = []
+    const matrixOnCtx: any = {
+      cwd: '/ws-perf-matrix-on',
+      opId: 'op-matrix-on',
+      logEvent: (level: string, event: string, fields: any) => {
+        matrixOnDegradedEvents.push({ level, event, fields })
+      },
+      platform: {
+        fs: makeFakeFs({ 'docs/agents/yunxiao.yaml': matrixOnYaml }),
+        env: makeFakeEnv({ YUNXIAO_TOKEN: 'pt-validtoken12345678' }),
+      },
+      fetch: async (input: string | URL) => {
+        const u = String(input)
+        if (u.endsWith('/workitems:search')) {
+          return new Response(JSON.stringify(matrixOnItems.map((it) => ({ ...it, description: undefined }))), {
+            status: 200,
+            headers: { 'x-page': '1', 'x-per-page': '100', 'x-total': '3', 'x-total-pages': '1' },
+          })
+        }
+        if (u.includes('/relationWorkitemTypes?relationType=DEPEND_ON')) {
+          return new Response(JSON.stringify([{ id: 'wt-task-mon', name: '任务' }]), { status: 200 })
+        }
+        if (u.includes('/relationRecords') && u.includes('relationType=DEPEND_ON')) {
+          matrixOnDependOnRecordCalls += 1
+          if (u.includes('dd000000000000000000000002')) {
+            if (failMatrixOnSingleRecord) return new Response('single record 503', { status: 503 })
+            return new Response(JSON.stringify([{ id: 'dd000000000000000000000001', serialNumber: 'MON-1' }]), { status: 200 })
+          }
+          return new Response(JSON.stringify([]), { status: 200 })
+        }
+        const wiMatch = u.match(/\/workitems\/([^/?]+)$/)
+        if (wiMatch) {
+          const found = matrixOnStore.get(decodeURIComponent(wiMatch[1]))
+          return found ? new Response(JSON.stringify(found), { status: 200 }) : new Response('{}', { status: 404 })
+        }
+        return new Response('unexpected: ' + u, { status: 500 })
+      },
+    }
+    const matrixOnList = await backend.list(matrixOnRef, { state: 'open' }, matrixOnCtx)
+    const matrixOnTask2 = matrixOnList.ok ? matrixOnList.data.find((i: any) => i.key === '2') : null
+    const matrixOnMergedKeys = (matrixOnTask2?.blockedBy || []).map((b: any) => b.key).sort()
+    // 当 capability === 'allowed' 但列表内单条 DEPEND_ON 记录探测 503 时：不炸毁整表，记 list:transport 并回退正文 DSH-BLOCKED-BY (#3)
+    failMatrixOnSingleRecord = true
+    const matrixOnSingleTimeoutList = await backend.list(matrixOnRef, { state: 'open' }, matrixOnCtx)
+    failMatrixOnSingleRecord = false
+    const matrixOnSingleTimeoutTask2 = matrixOnSingleTimeoutList.ok
+      ? matrixOnSingleTimeoutList.data.find((i: any) => i.key === '2')
+      : null
+    const loggedAllowedSingleProbeDegraded = matrixOnDegradedEvents.some(
+      (e) => e.event === 'read.degraded' && e.fields?.op === 'list' && e.fields?.reason === 'list:transport',
+    )
+
+    // (c) 写路径 setBlockedBy 遇 400 矩阵约束回退时同步写入能力缓存，后续 list 跳过 DEPEND_ON 探测
+    const writeLearnRef = {
+      backend: 'yunxiao',
+      refId: '654321098765432109876543/p0n3writelearn000000000001',
+      name: 'WriteLearnProj',
+      url: 'https://devops.aliyun.com/projex/project/p0n3writelearn000000000001',
+    }
+    const writeLearnYaml = [
+      'organizationId: 654321098765432109876543',
+      'projectId: p0n3writelearn000000000001',
+      'customCode: WLRN',
+    ].join('\n')
+    const writeLearnItems: any[] = [
+      {
+        id: 'ee000000000000000000000001',
+        serialNumber: 'WLRN-1',
+        subject: 'WLRN 1',
+        description: '# 1\n',
+        formatType: 'MARKDOWN',
+        statusStageId: '1',
+        parentId: null,
+        labels: [],
+        workitemType: { id: 'wt-task-wlrn', name: '任务' },
+        gmtCreate: 1789000021000,
+        gmtModified: 1789000021000,
+      },
+      {
+        id: 'ee000000000000000000000002',
+        serialNumber: 'WLRN-2',
+        subject: 'WLRN 2',
+        description: '# 2\n',
+        formatType: 'MARKDOWN',
+        statusStageId: '1',
+        parentId: null,
+        labels: [],
+        workitemType: { id: 'wt-task-wlrn', name: '任务' },
+        gmtCreate: 1789000022000,
+        gmtModified: 1789000022000,
+      },
+    ]
+    const writeLearnStore = new Map<string, any>()
+    for (const it of writeLearnItems) { writeLearnStore.set(it.id, it); writeLearnStore.set(it.serialNumber, it) }
+    let writeLearnDependOnGetsAfterWrite = 0
+    let writeLearnFinished = false
+    const writeLearnEvents: Array<{ level: string; event: string; fields: any }> = []
+    const writeLearnCtx: any = {
+      cwd: '/ws-perf-write-learn',
+      opId: 'op-write-learn',
+      logEvent: (level: string, event: string, fields: any) => {
+        writeLearnEvents.push({ level, event, fields })
+      },
+      platform: {
+        fs: makeFakeFs({ 'docs/agents/yunxiao.yaml': writeLearnYaml }),
+        env: makeFakeEnv({ YUNXIAO_TOKEN: 'pt-validtoken12345678' }),
+      },
+      fetch: async (input: string | URL, init?: RequestInit) => {
+        const u = String(input)
+        const method = String(init?.method || 'GET').toUpperCase()
+        if (u.endsWith('/workitems:search')) {
+          return new Response(JSON.stringify(writeLearnItems.map((it) => ({ ...it, description: undefined }))), {
+            status: 200,
+            headers: { 'x-page': '1', 'x-per-page': '100', 'x-total': '2', 'x-total-pages': '1' },
+          })
+        }
+        if (u.includes('/relationWorkitemTypes?relationType=DEPEND_ON')) {
+          return new Response('temporary 503', { status: 503 })
+        }
+        if (u.includes('/relationRecords') && method === 'POST') {
+          const body = JSON.parse(String(init?.body || '{}'))
+          if (body.relationType === 'DEPEND_ON') {
+            return new Response(JSON.stringify({ errorMessage: '无法创建此关系, 不满足关系对应的类型约束！' }), { status: 400 })
+          }
+          return new Response(JSON.stringify({ ok: true }), { status: 200 })
+        }
+        if (u.includes('/relationRecords') && method === 'GET') {
+          if (writeLearnFinished && u.includes('relationType=DEPEND_ON')) writeLearnDependOnGetsAfterWrite += 1
+          return new Response(JSON.stringify([]), { status: 200 })
+        }
+        const wiMatch = u.match(/\/workitems\/([^/?]+)$/)
+        if (wiMatch) {
+          const found = writeLearnStore.get(decodeURIComponent(wiMatch[1]))
+          if (!found) return new Response('{}', { status: 404 })
+          if (method === 'PUT') {
+            const body = JSON.parse(String(init?.body || '{}'))
+            if (typeof body.description === 'string') found.description = body.description
+            return new Response(JSON.stringify(found), { status: 200 })
+          }
+          return new Response(JSON.stringify(found), { status: 200 })
+        }
+        return new Response('unexpected: ' + u, { status: 500 })
+      },
+    }
+    const writeLearnSetRes = await backend.setBlockedBy(writeLearnRef, '2', ['1'], {}, writeLearnCtx)
+    writeLearnFinished = true
+    const writeLearnListAfter = await backend.list(writeLearnRef, { state: 'open' }, writeLearnCtx)
+
+    // (d) 能力探测遇到临时 503 时：列表刷新记录白名单降级日志并降级到正文阻塞标记（不触发 N 条 DEPEND_ON 探测、不炸毁整表、不污染缓存）
+    const transientProbeRef = {
+      backend: 'yunxiao',
+      refId: '654321098765432109876543/p0n3transient0000000000001',
+      name: 'TransientProbeProj',
+      url: 'https://devops.aliyun.com/projex/project/p0n3transient0000000000001',
+    }
+    const transientProbeYaml = [
+      'organizationId: 654321098765432109876543',
+      'projectId: p0n3transient0000000000001',
+      'customCode: TRNS',
+    ].join('\n')
+    const transientProbeItems: any[] = [
+      {
+        id: 'ee100000000000000000000001',
+        serialNumber: 'TRNS-1',
+        subject: '前置 1',
+        description: '# 1\n',
+        formatType: 'MARKDOWN',
+        statusStageId: '1',
+        parentId: null,
+        labels: [],
+        workitemType: { id: 'wt-task-trns', name: '任务' },
+        gmtCreate: 1789000025000,
+        gmtModified: 1789000025000,
+      },
+      {
+        id: 'ee100000000000000000000002',
+        serialNumber: 'TRNS-2',
+        subject: '正文受阻 2',
+        description: '<!-- DSH-BLOCKED-BY: 1 -->\nBlocked by: #1\n# 2\n',
+        formatType: 'MARKDOWN',
+        statusStageId: '1',
+        parentId: null,
+        labels: [],
+        workitemType: { id: 'wt-task-trns', name: '任务' },
+        gmtCreate: 1789000026000,
+        gmtModified: 1789000026000,
+      },
+    ]
+    const transientProbeStore = new Map<string, any>(transientProbeItems.map((it) => [it.id, it]))
+    let transientProbeOutage = true
+    let transientRelTypeCalls = 0
+    let transientDependOnRecordCalls = 0
+    const transientDegradedEvents: Array<{ level: string; event: string; fields: any }> = []
+    const transientProbeCtx: any = {
+      cwd: '/ws-perf-transient-probe',
+      opId: 'op-transient-probe',
+      logEvent: (level: string, event: string, fields: any) => {
+        transientDegradedEvents.push({ level, event, fields })
+      },
+      platform: {
+        fs: makeFakeFs({ 'docs/agents/yunxiao.yaml': transientProbeYaml }),
+        env: makeFakeEnv({ YUNXIAO_TOKEN: 'pt-validtoken12345678' }),
+      },
+      fetch: async (input: string | URL) => {
+        const u = String(input)
+        if (u.endsWith('/workitems:search')) {
+          return new Response(JSON.stringify(transientProbeItems.map((it) => ({ ...it, description: undefined }))), {
+            status: 200,
+            headers: { 'x-page': '1', 'x-per-page': '100', 'x-total': '2', 'x-total-pages': '1' },
+          })
+        }
+        if (u.includes('/relationWorkitemTypes?relationType=DEPEND_ON')) {
+          transientRelTypeCalls += 1
+          return transientProbeOutage
+            ? new Response('upstream 503', { status: 503 })
+            : new Response(JSON.stringify([]), { status: 200 })
+        }
+        if (u.includes('/relationRecords')) {
+          if (u.includes('relationType=DEPEND_ON')) {
+            transientDependOnRecordCalls += 1
+            return new Response('should not amplify', { status: 503 })
+          }
+          return new Response(JSON.stringify([]), { status: 200 })
+        }
+        const wiMatch = u.match(/\/workitems\/([^/?]+)$/)
+        if (wiMatch) {
+          const found = transientProbeStore.get(decodeURIComponent(wiMatch[1]))
+          return found ? new Response(JSON.stringify(found), { status: 200 }) : new Response('{}', { status: 404 })
+        }
+        return new Response('unexpected: ' + u, { status: 500 })
+      },
+    }
+    const transientListDuringOutage = await backend.list(transientProbeRef, { state: 'open' }, transientProbeCtx)
+    const transientTask2 = transientListDuringOutage.ok
+      ? transientListDuringOutage.data.find((i: any) => i.key === '2')
+      : null
+    // listSubIssues 在能力探测 503 时也应归属到 subIssues / subIssues:transport，而不是误记为 list
+    transientProbeItems[1].parentId = transientProbeItems[0].id
+    transientProbeItems[1].gmtModified += 1000
+    const transientSubDuringOutage = await backend.listSubIssues(transientProbeRef, '1', {}, transientProbeCtx)
+    transientProbeItems[1].parentId = null
+    transientProbeItems[1].gmtModified += 1000
+    transientProbeOutage = false
+    const transientListAfterRecovery = await backend.list(transientProbeRef, { state: 'open' }, transientProbeCtx)
+    const transientListCachedThird = await backend.list(transientProbeRef, { state: 'open' }, transientProbeCtx)
+    const loggedTransientDegraded = transientDegradedEvents.some(
+      (e) => e.event === 'read.degraded' && e.fields?.op === 'list' && e.fields?.reason === 'list:transport',
+    )
+    const loggedSubIssuesDegraded = transientDegradedEvents.some(
+      (e) => e.event === 'read.degraded' && e.fields?.op === 'subIssues' && e.fields?.reason === 'subIssues:transport',
+    )
+    const writePathEmittedNoReadDegraded = !writeLearnEvents.some((e) => e.event === 'read.degraded')
+
+    check(
+      matrixOffListFirst.ok === true &&
+        matrixOffListSecond.ok === true &&
+        matrixOffRelTypeCalls === 1 &&
+        matrixOffDependOnRecordCalls === 0 &&
+        matrixOffTask2?.blockedBy?.length === 1 &&
+        matrixOffTask2?.blockedBy?.[0]?.key === '1' &&
+        matrixOffTask2?.blockedBy?.[0]?.title === '前置任务 1' &&
+        matrixOnList.ok === true &&
+        matrixOnDependOnRecordCalls > 0 &&
+        matrixOnMergedKeys.join(',') === '1,3' &&
+        matrixOnSingleTimeoutList.ok === true &&
+        matrixOnSingleTimeoutTask2?.blockedBy?.map((b: any) => b.key).join(',') === '3' &&
+        loggedAllowedSingleProbeDegraded &&
+        writeLearnSetRes.ok === true &&
+        writeLearnListAfter.ok === true &&
+        writeLearnDependOnGetsAfterWrite === 0 &&
+        writePathEmittedNoReadDegraded &&
+        transientListDuringOutage.ok === true &&
+        transientSubDuringOutage.ok === true &&
+        transientTask2?.blockedBy?.[0]?.key === '1' &&
+        transientDependOnRecordCalls === 0 &&
+        loggedTransientDegraded &&
+        loggedSubIssuesDegraded &&
+        transientListAfterRecovery.ok === true &&
+        transientListCachedThird.ok === true &&
+        transientRelTypeCalls === 3,
+      '13.3 按 (refId, workitemTypeId) 缓存 DEPEND_ON 矩阵能力：禁用零探测、启用双源合并与单条超时软化、400 回退学习能力且写路径不伪造读降级日志、list/listSubIssues 按真实操作名记降级日志且不污染缓存',
+      {
+        matrixOffRelTypeCalls,
+        matrixOffDependOnRecordCalls,
+        matrixOnDependOnRecordCalls,
+        matrixOnMergedKeys,
+        loggedAllowedSingleProbeDegraded,
+        writeLearnDependOnGetsAfterWrite,
+        writePathEmittedNoReadDegraded,
+        transientDependOnRecordCalls,
+        transientRelTypeCalls,
+        loggedTransientDegraded,
+        loggedSubIssuesDegraded,
+      },
+    )
+
+    // 13.4 listPage 回归契约定义的薄行语义：每页仅发 SearchWorkitems，0 次 GetWorkitem 与 0 次 DEPEND_ON 探测，
+    //      仍能按 state 过滤并返回规范薄行（含同页原生 parentId 键桥接与 labels）
+    const thinPageRepoRef = {
+      backend: 'yunxiao',
+      refId: '654321098765432109876543/p0n4thinpage00000000000001',
+      name: 'ThinPageProj',
+      url: 'https://devops.aliyun.com/projex/project/p0n4thinpage00000000000001',
+    }
+    const thinPageYaml = [
+      'organizationId: 654321098765432109876543',
+      'projectId: p0n4thinpage00000000000001',
+      'customCode: THIN',
+    ].join('\n')
+    const thinPageSearchRows: any[] = [
+      {
+        id: 'ff000000000000000000000001',
+        serialNumber: 'THIN-1',
+        subject: '薄行地图 1',
+        statusStageId: '1',
+        parentId: null,
+        labels: [{ id: 'lbl-m', name: 'wayfinder:map', color: '#5319e7' }],
+        gmtCreate: 1789000031000,
+        gmtModified: 1789000031000,
+      },
+      {
+        id: 'ff000000000000000000000002',
+        serialNumber: 'THIN-2',
+        subject: '薄行已关闭 2',
+        statusStageId: '4',
+        parentId: 'ff000000000000000000000001',
+        labels: [{ id: 'lbl-t', name: 'wayfinder:task', color: '#0e8a16' }],
+        gmtCreate: 1789000032000,
+        gmtModified: 1789000032000,
+      },
+    ]
+    let thinPageSearchCalls = 0
+    let thinPageGetCalls = 0
+    let thinPageDependOnCalls = 0
+    const thinPageCtx: any = {
+      cwd: '/ws-perf-thin-page',
+      platform: {
+        fs: makeFakeFs({ 'docs/agents/yunxiao.yaml': thinPageYaml }),
+        env: makeFakeEnv({ YUNXIAO_TOKEN: 'pt-validtoken12345678' }),
+      },
+      fetch: async (input: string | URL) => {
+        const u = String(input)
+        if (u.endsWith('/workitems:search')) {
+          thinPageSearchCalls += 1
+          return new Response(JSON.stringify(thinPageSearchRows), {
+            status: 200,
+            headers: { 'x-page': '1', 'x-per-page': '50', 'x-total': '2', 'x-total-pages': '1' },
+          })
+        }
+        if (u.includes('/relationRecords')) {
+          thinPageDependOnCalls += 1
+          return new Response(JSON.stringify([]), { status: 200 })
+        }
+        if (/\/workitems\/[^/?]+$/.test(u)) {
+          thinPageGetCalls += 1
+          return new Response(JSON.stringify({ ...thinPageSearchRows[0], description: 'should not be fetched' }), { status: 200 })
+        }
+        return new Response('unexpected: ' + u, { status: 500 })
+      },
+    }
+    const thinAllPage = await backend.listPage(thinPageRepoRef, undefined, { limit: 50 }, thinPageCtx)
+    const thinClosedPage = await backend.listPage(thinPageRepoRef, { state: 'closed' }, { limit: 50 }, thinPageCtx)
+    const thinClosedItem = thinClosedPage.ok ? thinClosedPage.data.items[0] : null
+    check(
+      thinAllPage.ok === true &&
+        thinAllPage.data.items.length === 2 &&
+        thinAllPage.data.total === 2 &&
+        thinClosedPage.ok === true &&
+        thinClosedPage.data.items.length === 1 &&
+        thinClosedItem?.key === '2' &&
+        thinClosedItem?.state === 'closed' &&
+        thinClosedItem?.parentKey === '1' &&
+        thinPageSearchCalls === 3 && // 1(all) + 1(closed page) + 1(closed counts)
+        thinPageGetCalls === 0 &&
+        thinPageDependOnCalls === 0,
+      '13.4 listPage 回归契约薄行语义：仅发 SearchWorkitems，0 次 GetWorkitem 与 0 次 DEPEND_ON 探测，state 过滤与同页原生 parentKey 正常',
+      { thinPageSearchCalls, thinPageGetCalls, thinPageDependOnCalls, closedCount: thinClosedPage.ok ? thinClosedPage.data.items.length : -1 },
+    )
+
+    // 13.5 setBlockedBy 写前局部环检：从 wantedKeys 沿 blockedBy 局部遍历并复用进程内详情缓存，
+    //      50 条无关工作项不被扫描（0 次 SearchWorkitems、0 次无关 GetWorkitem），精准拦截直接环与 4 跳间接环
+    const localCycleRepoRef = {
+      backend: 'yunxiao',
+      refId: '654321098765432109876543/p1n5localcycle000000000001',
+      name: 'LocalCycleProj',
+      url: 'https://devops.aliyun.com/projex/project/p1n5localcycle000000000001',
+    }
+    const localCycleYaml = [
+      'organizationId: 654321098765432109876543',
+      'projectId: p1n5localcycle000000000001',
+      'customCode: LCYC',
+    ].join('\n')
+    const localCycleItems: any[] = [
+      {
+        id: 'aa150000000000000000000001',
+        serialNumber: 'LCYC-1',
+        subject: '链节点 1',
+        description: '# Node 1\n',
+        formatType: 'MARKDOWN',
+        statusStageId: '1',
+        parentId: null,
+        labels: [],
+        workitemType: { id: 'wt-task-lcyc', name: '任务' },
+        gmtCreate: 1789000100001,
+        gmtModified: 1789000100001,
+      },
+      {
+        id: 'aa150000000000000000000002',
+        serialNumber: 'LCYC-2',
+        subject: '链节点 2',
+        description: '<!-- DSH-BLOCKED-BY: 1 -->\nBlocked by: #1\n# Node 2\n',
+        formatType: 'MARKDOWN',
+        statusStageId: '1',
+        parentId: null,
+        labels: [],
+        workitemType: { id: 'wt-task-lcyc', name: '任务' },
+        gmtCreate: 1789000100002,
+        gmtModified: 1789000100002,
+      },
+      {
+        id: 'aa150000000000000000000003',
+        serialNumber: 'LCYC-3',
+        subject: '链节点 3',
+        description: '<!-- DSH-BLOCKED-BY: 2 -->\nBlocked by: #2\n# Node 3\n',
+        formatType: 'MARKDOWN',
+        statusStageId: '1',
+        parentId: null,
+        labels: [],
+        workitemType: { id: 'wt-task-lcyc', name: '任务' },
+        gmtCreate: 1789000100003,
+        gmtModified: 1789000100003,
+      },
+      {
+        id: 'aa150000000000000000000004',
+        serialNumber: 'LCYC-4',
+        subject: '链节点 4',
+        description: '# Node 4\n',
+        formatType: 'MARKDOWN',
+        statusStageId: '1',
+        parentId: null,
+        labels: [],
+        workitemType: { id: 'wt-task-lcyc', name: '任务' },
+        gmtCreate: 1789000100004,
+        gmtModified: 1789000100004,
+      },
+    ]
+    for (let i = 10; i < 60; i++) {
+      localCycleItems.push({
+        id: 'aa1500000000000000000000' + String(i).padStart(2, '0'),
+        serialNumber: 'LCYC-' + String(i),
+        subject: '无关票 ' + i,
+        description: '# Unrelated ' + i + '\n',
+        formatType: 'MARKDOWN',
+        statusStageId: '4',
+        parentId: null,
+        labels: [],
+        workitemType: { id: 'wt-task-lcyc', name: '任务' },
+        gmtCreate: 1789000100000 + i,
+        gmtModified: 1789000100000 + i,
+      })
+    }
+    const localCycleStore = new Map<string, any>()
+    for (const it of localCycleItems) {
+      localCycleStore.set(it.id, it)
+      localCycleStore.set(it.serialNumber, it)
+      markersMod.rememberYunxiaoIssueIdentity(localCycleRepoRef.refId, { id: it.id, serialNumber: it.serialNumber })
+    }
+    let localCycleSearchCalls = 0
+    let localCycleUnrelatedGets = 0
+    let localCycleDependOnGets = 0
+    const localCycleGetCalls: string[] = []
+    const localCycleCtx: any = {
+      cwd: '/ws-perf-local-cycle',
+      platform: {
+        fs: makeFakeFs({ 'docs/agents/yunxiao.yaml': localCycleYaml }),
+        env: makeFakeEnv({ YUNXIAO_TOKEN: 'pt-validtoken12345678' }),
+      },
+      fetch: async (input: string | URL, init?: RequestInit) => {
+        const u = String(input)
+        const method = String(init?.method || 'GET').toUpperCase()
+        if (u.endsWith('/workitems:search')) {
+          localCycleSearchCalls += 1
+          return new Response(JSON.stringify(localCycleItems.map((it) => ({ ...it, description: undefined }))), {
+            status: 200,
+            headers: { 'x-page': '1', 'x-per-page': '100', 'x-total': String(localCycleItems.length), 'x-total-pages': '1' },
+          })
+        }
+        if (u.includes('/relationWorkitemTypes?relationType=DEPEND_ON')) {
+          return new Response(JSON.stringify([]), { status: 200 })
+        }
+        if (u.includes('/relationRecords') && method === 'GET') {
+          if (u.includes('relationType=DEPEND_ON')) localCycleDependOnGets += 1
+          return new Response(JSON.stringify([]), { status: 200 })
+        }
+        if (u.includes('/relationRecords') && method === 'POST') {
+          return new Response(JSON.stringify({ ok: true }), { status: 200 })
+        }
+        const wiMatch = u.match(/\/workitems\/([^/?]+)$/)
+        if (wiMatch) {
+          const idOrSerial = decodeURIComponent(wiMatch[1])
+          const found = localCycleStore.get(idOrSerial)
+          if (!found) return new Response('{}', { status: 404 })
+          if (method === 'PUT') {
+            const body = JSON.parse(String(init?.body || '{}'))
+            if (typeof body.description === 'string') found.description = body.description
+            return new Response(JSON.stringify(found), { status: 200 })
+          }
+          localCycleGetCalls.push(found.id)
+          const num = Number(String(found.serialNumber).split('-')[1] || 0)
+          if (num >= 10) localCycleUnrelatedGets += 1
+          return new Response(JSON.stringify(found), { status: 200 })
+        }
+        return new Response('unexpected: ' + u, { status: 500 })
+      },
+    }
+
+    // 正常加边 #4 -> #3（无环，同时把链上节点 #3、#2、#1 写入详情缓存）
+    const okEdgeRes = await backend.setBlockedBy(localCycleRepoRef, '4', ['3'], {}, localCycleCtx)
+    // 直接环 #1 -> #2（已有 #2 -> #1）：链节点 #2 应直接命中详情缓存，不重复发 GetWorkitem(#2)
+    localCycleGetCalls.length = 0
+    const directCycleRes = await backend.setBlockedBy(localCycleRepoRef, '1', ['2'], {}, localCycleCtx)
+    const directCycleReusedNode2Cache = !localCycleGetCalls.includes('aa150000000000000000000002')
+    // 多跳间接环 #1 -> #4（已有 #4 -> #3 -> #2 -> #1）：#3 和 #2 处于新鲜窗口内命中缓存不重拉
+    localCycleGetCalls.length = 0
+    const multiHopCycleRes = await backend.setBlockedBy(localCycleRepoRef, '1', ['4'], {}, localCycleCtx)
+    const multiHopReusedMidChainCache =
+      !localCycleGetCalls.includes('aa150000000000000000000003') &&
+      !localCycleGetCalls.includes('aa150000000000000000000002')
+    // 外部网页编辑场景：缓存超过新鲜窗口（写入 60 秒前的旧条目）时，局部环检必须回源拉取最新正文并拦截外部新增的环（#3 新增阻塞于 #4 后再尝试 #4 -> #3）
+    const detailCacheMod = await imp('src/tracker/rooms/yunxiao/issues/detail-cache.ts')
+    detailCacheMod.rememberYunxiaoWorkitemDetail(
+      localCycleRepoRef.refId,
+      'aa150000000000000000000003',
+      { ...localCycleItems[2] },
+      Date.now() - 60_000,
+    )
+    localCycleItems[2].description = '<!-- DSH-BLOCKED-BY: 4 -->\nBlocked by: #4\n# Node 3 external edit\n'
+    localCycleGetCalls.length = 0
+    const externalEditCycleRes = await backend.setBlockedBy(localCycleRepoRef, '4', ['3'], {}, localCycleCtx)
+    const staleCacheRefetchedNode3 = localCycleGetCalls.includes('aa150000000000000000000003')
+
+    check(
+      okEdgeRes.ok === true &&
+        okEdgeRes.data.blockedBy?.map((b: any) => b.key).join(',') === '3' &&
+        directCycleRes.ok === false &&
+        directCycleRes.error.kind === 'conflict' &&
+        directCycleRes.error.stage === 'input-refused' &&
+        directCycleReusedNode2Cache &&
+        multiHopCycleRes.ok === false &&
+        multiHopCycleRes.error.kind === 'conflict' &&
+        multiHopCycleRes.error.stage === 'input-refused' &&
+        multiHopReusedMidChainCache &&
+        externalEditCycleRes.ok === false &&
+        externalEditCycleRes.error.kind === 'conflict' &&
+        externalEditCycleRes.error.stage === 'input-refused' &&
+        staleCacheRefetchedNode3 &&
+        localCycleSearchCalls === 0 &&
+        localCycleUnrelatedGets === 0 &&
+        localCycleDependOnGets === 0,
+      '13.5 setBlockedBy 局部环检：0 次全仓扫描、0 次无关票拉取、新鲜窗口内复用详情缓存、过期回源拦截外部编辑环，准确拦截直接环与 4 跳间接环',
+      {
+        localCycleSearchCalls,
+        localCycleUnrelatedGets,
+        localCycleDependOnGets,
+        directCycleReusedNode2Cache,
+        multiHopReusedMidChainCache,
+        externalEditCycleRes: externalEditCycleRes.ok ? 'unexpected-ok' : externalEditCycleRes.error.kind,
+        staleCacheRefetchedNode3,
+      },
+    )
+
+    // 13.6 四条正文隐藏标记语义不变量综合回归：
+    //      1) DSH-ISSUE-KIND: spec（含开放规格票，以及被 list({ state: "open" }) 前置过滤掉的已关闭规格阻塞方仍保留 type === "spec"）；
+    //      2) DSH-ASSIGNEES（有标记返回真实认领人，无标记但原生 assignedTo 非空时返回 []）；
+    //      3) DSH-PARENT（原生 parentId 为空时按正文回退归属父票）；
+    //      4) DSH-BLOCKED-BY（禁用原生 DEPEND_ON 时按正文还原阻塞方标题、开闭状态与类型）。
+    const invariantSpecOpen = openListResult.ok ? openListResult.data.find((i: any) => i.key === '52') : null
+    const invariantMapClaimed = openListResult.ok ? openListResult.data.find((i: any) => i.key === '51') : null
+    const invariantTaskUnclaimed = openListResult.ok ? openListResult.data.find((i: any) => i.key === '55') : null
+    const invariantBugFallbackParent = openListResult.ok ? openListResult.data.find((i: any) => i.key === '53') : null
+    const invariantTaskBlockedByClosedSpec = openListResult.ok ? openListResult.data.find((i: any) => i.key === '54') : null
+    const closedSpecBlockerRef = invariantTaskBlockedByClosedSpec?.blockedBy?.[0]
+    check(
+      invariantSpecOpen?.type === 'spec' &&
+        invariantMapClaimed?.assignees?.length === 1 &&
+        invariantMapClaimed?.assignees?.[0]?.login === 'lead' &&
+        invariantTaskUnclaimed?.assignees?.length === 0 &&
+        invariantBugFallbackParent?.parentKey === '51' &&
+        invariantTaskBlockedByClosedSpec?.blockedBy?.length === 1 &&
+        closedSpecBlockerRef?.key === '1' &&
+        closedSpecBlockerRef?.state === 'closed' &&
+        closedSpecBlockerRef?.title === '已关闭历史票 #1' &&
+        closedSpecBlockerRef?.type === 'spec',
+      '13.6 四条正文隐藏标记语义不变量综合回归：规格区分（含已关闭规格阻塞方）、认领真源、父票回退与阻塞边回退全部成立',
+      {
+        specType: invariantSpecOpen?.type,
+        claimedAssignees: invariantMapClaimed?.assignees,
+        unclaimedAssignees: invariantTaskUnclaimed?.assignees,
+        fallbackParentKey: invariantBugFallbackParent?.parentKey,
+        closedSpecBlockerRef,
+      },
     )
   }
 

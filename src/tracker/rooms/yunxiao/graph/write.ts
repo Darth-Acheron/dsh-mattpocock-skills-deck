@@ -22,17 +22,20 @@ import { fail } from '../../../kernel/preflight.js'
 import { GITLAB_READ_TIMEOUT_MS } from '../../../../shared/time-config/src/values.js'
 import { errMsg, failYunxiao, isRelationMatrixConstraintError } from '../errors.js'
 import {
-  classifyYunxiaoIssueInput, isSameYunxiaoIssueInput, parseBlockedByFallback, resolveYunxiaoIssueKey, rewriteDescriptionWithBlockedPair,
+  classifyYunxiaoIssueInput, isSameYunxiaoIssueInput, parseBlockedByFallback, resolveYunxiaoIssueKey,
+  resolveYunxiaoWorkitemId, rewriteDescriptionWithBlockedPair,
 } from '../model/description-markers.js'
 import { bodyOfWorkitem, normalizeYunxiaoIssue } from '../model/normalize.js'
+import { peekFreshYunxiaoWorkitemDetail, rememberYunxiaoWorkitemDetail } from '../issues/detail-cache.js'
 import {
-  requestWorkitemRelationRecordCreate, requestWorkitemRelationRecordDelete, requestWorkitemUpdate,
-} from '../requests.js'
-import {
-  checkExpectedUpdatedAt, fetchRawWorkitem, resolveProjectRef, resolveRequiredWorkitemId,
+  checkExpectedUpdatedAt, createYunxiaoWorkitemRelation, deleteYunxiaoWorkitemRelation,
+  fetchRawWorkitem, resolveProjectRef, resolveRequiredWorkitemId, updateYunxiaoWorkitem,
   type CtxLike, type RawBag, type RepoLike, type ResolvedProjectRef,
 } from '../issues/shared.js'
-import { probeNativeRelationTargets, resolveIssueRefsWithState, scanProjectBlockingSnapshot } from './read.js'
+import { indexKnownRaw, probeNativeRelationTargets, resolveIssueRefsWithState } from './read.js'
+import {
+  extractWorkitemTypeId, isYunxiaoDependOnSupported, rememberYunxiaoDependOnSupport,
+} from './relation-capability.js'
 
 /** 在阻塞邻接表上应用拟写入的边（startKey -> newBlockers）后执行 DFS 环检测。 */
 export function hasBlockingCycle(allBlockedByMap: Map<string, string[]>, startKey: string, newBlockers: readonly string[]): boolean {
@@ -54,46 +57,57 @@ export function hasBlockingCycle(allBlockedByMap: Map<string, string[]>, startKe
   return false
 }
 
-/** 构建用于写前环检的完整阻塞图（合并项目快照与沿边可达节点的原生 DEPEND_ON 及正文标记）。 */
+/** 从 wantedKeys 出发沿 blockedBy 边做局部 BFS 构建写前环检子图（不再全仓扫描无关工作项，复用详情缓存与 DEPEND_ON 矩阵能力缓存）。 */
 async function buildCycleCheckGraph(
-  opCtx: CtxLike | null | undefined, proj: ResolvedProjectRef, repo: RepoLike, wantedKeys: readonly string[],
+  opCtx: CtxLike | null | undefined, proj: ResolvedProjectRef, startKey: string, wantedKeys: readonly string[],
 ): Promise<{ graph: Map<string, string[]>; knownRaw: Map<string, RawBag> }> {
-  const snapshot = await scanProjectBlockingSnapshot(opCtx, proj, repo)
-  const { blockedByMap: graph, knownRaw } = snapshot
+  const graph = new Map<string, string[]>()
+  const knownRaw = new Map<string, RawBag>()
   const seen = new Set<string>()
-  const stack = [...wantedKeys]
-  while (stack.length > 0) {
-    const curKey = stack.pop()!
-    if (seen.has(curKey)) continue
+  const queue = [...wantedKeys]
+  while (queue.length > 0) {
+    const curKey = queue.shift()!
+    if (!curKey || seen.has(curKey)) continue
     seen.add(curKey)
-    if (graph.has(curKey)) {
-      for (const nextKey of graph.get(curKey) || []) { if (!seen.has(nextKey)) stack.push(nextKey) }
-      continue
-    }
+    if (curKey === startKey) break
     let raw = knownRaw.get(curKey)
     let workitemId = raw && typeof raw['id'] === 'string' ? raw['id'].trim() : ''
+    if (!raw || !workitemId) {
+      const knownId = resolveYunxiaoWorkitemId(proj.refId, curKey) || ''
+      const cached = knownId ? peekFreshYunxiaoWorkitemDetail(proj.refId, knownId) : null
+      if (cached) {
+        raw = cached
+        workitemId = (typeof cached['id'] === 'string' && cached['id'].trim()) || knownId
+        indexKnownRaw(knownRaw, proj.refId, cached, curKey)
+      }
+    }
     if (!raw || !workitemId) {
       const fetched = await fetchRawWorkitem(opCtx, proj, curKey)
       if (fetched.ok) {
         raw = fetched.raw; workitemId = fetched.workitemId
-        knownRaw.set(fetched.key, fetched.raw); knownRaw.set(fetched.workitemId.toLowerCase(), fetched.raw)
+        rememberYunxiaoWorkitemDetail(proj.refId, fetched.workitemId, fetched.raw)
+        indexKnownRaw(knownRaw, proj.refId, fetched.raw, fetched.key)
       }
     }
     const fromBody = raw ? parseBlockedByFallback(bodyOfWorkitem(raw)) || [] : []
     const nativeKeys: string[] = []
     if (workitemId) {
-      const probe = await probeNativeRelationTargets(opCtx, proj, workitemId, 'DEPEND_ON')
-      if (!probe.probeFailed) {
-        for (const tid of probe.targetIds) {
-          let k = resolveYunxiaoIssueKey(proj.refId, tid) || ''
-          if (!k) { const r = await resolveRequiredWorkitemId(opCtx, proj, tid); if (r.ok) k = r.key }
-          if (k && !nativeKeys.includes(k)) nativeKeys.push(k)
+      const dependOnSupported = await isYunxiaoDependOnSupported(opCtx, proj, raw)
+      if (dependOnSupported) {
+        const probe = await probeNativeRelationTargets(opCtx, proj, workitemId, 'DEPEND_ON')
+        if (!probe.probeFailed) {
+          for (const tid of probe.targetIds) {
+            let k = resolveYunxiaoIssueKey(proj.refId, tid) || ''
+            if (!k) { const r = await resolveRequiredWorkitemId(opCtx, proj, tid); if (r.ok) k = r.key }
+            if (k && !nativeKeys.includes(k)) nativeKeys.push(k)
+          }
         }
       }
     }
-    const merged = [...new Set([...(graph.get(curKey) || []), ...fromBody, ...nativeKeys])]
+    const merged = [...new Set([...fromBody, ...nativeKeys])]
     graph.set(curKey, merged)
-    for (const nextKey of merged) { if (!seen.has(nextKey)) stack.push(nextKey) }
+    if (merged.includes(startKey)) break
+    for (const nextKey of merged) { if (nextKey && !seen.has(nextKey)) queue.push(nextKey) }
   }
   return { graph, knownRaw }
 }
@@ -108,11 +122,11 @@ async function tryWriteNativeDependOn(
   const addedIds: string[] = []
   for (const targetId of wantedWorkitemIds) {
     if (currentLower.has(targetId.toLowerCase())) continue
-    const createRes = await requestWorkitemRelationRecordCreate(opCtx, proj.organizationId, selfWorkitemId, 'DEPEND_ON', targetId, GITLAB_READ_TIMEOUT_MS)
+    const createRes = await createYunxiaoWorkitemRelation(opCtx, proj, selfWorkitemId, 'DEPEND_ON', targetId, GITLAB_READ_TIMEOUT_MS)
     if (!createRes.ok) {
       if (isRelationMatrixConstraintError(createRes)) {
         for (const added of addedIds) {
-          try { await requestWorkitemRelationRecordDelete(opCtx, proj.organizationId, selfWorkitemId, 'DEPEND_ON', added, GITLAB_READ_TIMEOUT_MS) } catch { /* rollback */ }
+          try { await deleteYunxiaoWorkitemRelation(opCtx, proj, selfWorkitemId, 'DEPEND_ON', added, GITLAB_READ_TIMEOUT_MS) } catch { /* rollback */ }
         }
         return { ok: false, fallback: true }
       }
@@ -122,7 +136,7 @@ async function tryWriteNativeDependOn(
   }
   for (const curId of currentDependOnIds) {
     if (wantedLower.has(curId.toLowerCase())) continue
-    const delRes = await requestWorkitemRelationRecordDelete(opCtx, proj.organizationId, selfWorkitemId, 'DEPEND_ON', curId, GITLAB_READ_TIMEOUT_MS)
+    const delRes = await deleteYunxiaoWorkitemRelation(opCtx, proj, selfWorkitemId, 'DEPEND_ON', curId, GITLAB_READ_TIMEOUT_MS)
     if (!delRes.ok && !isRelationMatrixConstraintError(delRes)) {
       return { ok: false, fallback: false, error: failYunxiao(delRes, delRes.stderr || delRes.stdout || '删除原生 DEPEND_ON 阻塞关系失败', delRes, opCtx ?? undefined).error }
     }
@@ -137,11 +151,11 @@ async function syncFallbackAssociatedRelations(
 ): Promise<void> {
   const wantedLower = new Set(wantedWorkitemIds.map((id) => id.toLowerCase()))
   for (const targetId of wantedWorkitemIds) {
-    try { await requestWorkitemRelationRecordCreate(opCtx, proj.organizationId, selfWorkitemId, 'ASSOCIATED', targetId, GITLAB_READ_TIMEOUT_MS) } catch { /* best-effort */ }
+    try { await createYunxiaoWorkitemRelation(opCtx, proj, selfWorkitemId, 'ASSOCIATED', targetId, GITLAB_READ_TIMEOUT_MS) } catch { /* best-effort */ }
   }
   for (const oldId of previousBlockerWorkitemIds) {
     if (wantedLower.has(oldId.toLowerCase())) continue
-    try { await requestWorkitemRelationRecordDelete(opCtx, proj.organizationId, selfWorkitemId, 'ASSOCIATED', oldId, GITLAB_READ_TIMEOUT_MS) } catch { /* best-effort */ }
+    try { await deleteYunxiaoWorkitemRelation(opCtx, proj, selfWorkitemId, 'ASSOCIATED', oldId, GITLAB_READ_TIMEOUT_MS) } catch { /* best-effort */ }
   }
 }
 
@@ -186,7 +200,7 @@ export async function setBlockedBy(
       if (!wantedKeys.includes(resolved.key)) { wantedKeys.push(resolved.key); wantedIds.push(resolved.workitemId) }
     }
 
-    const { graph, knownRaw } = await buildCycleCheckGraph(effective, proj, repo, wantedKeys)
+    const { graph, knownRaw } = await buildCycleCheckGraph(effective, proj, selfKey, wantedKeys)
     if (hasBlockingCycle(graph, selfKey, wantedKeys)) {
       return fail(ERROR_KIND.CONFLICT as ErrorKind, 'conflict: cycle detected for #' + selfKey + ' -> [' + wantedKeys.join(', ') + ']', JSON.stringify({ key: selfKey, wanted: wantedKeys, observed: Array.from(graph.entries()) }), TRACKER_ERROR_STAGE.INPUT_REFUSED)
     }
@@ -199,18 +213,27 @@ export async function setBlockedBy(
       if (r.ok && !oldBodyBlockerIds.includes(r.workitemId)) oldBodyBlockerIds.push(r.workitemId)
     }
 
-    const nativeProbe = await probeNativeRelationTargets(effective, proj, selfId, 'DEPEND_ON')
+    const selfTypeId = extractWorkitemTypeId(selfFetched.raw)
+    const dependOnSupported = await isYunxiaoDependOnSupported(effective, proj, selfFetched.raw)
     let usedNative = false
-    if (!nativeProbe.probeFailed && (wantedIds.length > 0 || nativeProbe.targetIds.length > 0)) {
-      const nativeWrite = await tryWriteNativeDependOn(effective, proj, selfId, wantedIds, nativeProbe.targetIds)
-      if (!nativeWrite.ok && !nativeWrite.fallback) return { ok: false, error: nativeWrite.error }
-      if (nativeWrite.ok) usedNative = true
+    if (dependOnSupported) {
+      const nativeProbe = await probeNativeRelationTargets(effective, proj, selfId, 'DEPEND_ON')
+      if (!nativeProbe.probeFailed && (wantedIds.length > 0 || nativeProbe.targetIds.length > 0)) {
+        const nativeWrite = await tryWriteNativeDependOn(effective, proj, selfId, wantedIds, nativeProbe.targetIds)
+        if (!nativeWrite.ok && !nativeWrite.fallback) return { ok: false, error: nativeWrite.error }
+        if (nativeWrite.ok) {
+          usedNative = true
+          if (selfTypeId && wantedIds.length > 0) rememberYunxiaoDependOnSupport(proj.refId, selfTypeId, true)
+        } else if (nativeWrite.fallback && selfTypeId) {
+          rememberYunxiaoDependOnSupport(proj.refId, selfTypeId, false)
+        }
+      }
     }
 
     if (usedNative) {
       const cleanedBody = rewriteDescriptionWithBlockedPair(oldBody, [])
       if (cleanedBody !== oldBody) {
-        const cleanUpd = await requestWorkitemUpdate(effective, proj.organizationId, selfId, { description: cleanedBody, formatType: 'MARKDOWN' }, GITLAB_READ_TIMEOUT_MS)
+        const cleanUpd = await updateYunxiaoWorkitem(effective, proj, selfId, { description: cleanedBody, formatType: 'MARKDOWN' }, GITLAB_READ_TIMEOUT_MS)
         if (!cleanUpd.ok) return failYunxiao(cleanUpd, cleanUpd.stderr || cleanUpd.stdout || '清理旧正文阻塞标记失败', cleanUpd, effective)
       }
       if (oldBodyBlockerIds.length > 0) {
@@ -235,7 +258,7 @@ export async function setBlockedBy(
 
     const newBody = rewriteDescriptionWithBlockedPair(oldBody, wantedKeys)
     if (newBody !== oldBody) {
-      const putRes = await requestWorkitemUpdate(effective, proj.organizationId, selfId, { description: newBody, formatType: 'MARKDOWN' }, GITLAB_READ_TIMEOUT_MS)
+      const putRes = await updateYunxiaoWorkitem(effective, proj, selfId, { description: newBody, formatType: 'MARKDOWN' }, GITLAB_READ_TIMEOUT_MS)
       if (!putRes.ok) return failYunxiao(putRes, putRes.stderr || putRes.stdout || '写入阻塞依赖正文标记失败', putRes, effective)
     }
     await syncFallbackAssociatedRelations(effective, proj, selfId, wantedIds, oldBodyBlockerIds)

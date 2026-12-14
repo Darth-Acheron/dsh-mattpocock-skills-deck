@@ -32,14 +32,15 @@ import {
 import { probeYunxiaoPlatformUser } from '../repo/current-user.js'
 import {
   requestProjectMembers, requestProjectWorkitemTypes,
-  requestWorkitemCreate, requestWorkitemRelationRecordCreate, requestWorkitemUpdate,
+  requestWorkitemCreate,
   requestWorkitemWorkflow, requestWorkitemWorkflowInfo, type YunxiaoCreateWorkitemBody,
 } from '../requests.js'
+import { invalidateYunxiaoWorkitemDetail } from './detail-cache.js'
 import { lookupByAnchor } from './idempotency.js'
 import { getIssue } from './read.js'
 import {
-  enrichWorkitemComments, ensureProjectLabelIdsForWrite, errMsg, extractAssigneeLogins,
-  fetchRawWorkitem, normalizeLabelInputs, resolveProjectRef, resolveRequiredWorkitemId,
+  createYunxiaoWorkitemRelation, enrichWorkitemComments, ensureProjectLabelIdsForWrite, errMsg, extractAssigneeLogins,
+  fetchRawWorkitem, normalizeLabelInputs, resolveProjectRef, resolveRequiredWorkitemId, updateYunxiaoWorkitem,
   type CtxLike, type RepoLike, type ResolvedProjectRef,
 } from './shared.js'
 
@@ -270,9 +271,10 @@ export async function createIssue(ctx: BackendContext, repo: RepositoryRef, inpu
     const createdBag = asRecord(createRes.data)
     const createdId = createdBag && typeof createdBag['id'] === 'string' ? createdBag['id'].trim() : ''
     if (!createdId) return fail(ERROR_KIND.PARSE as ErrorKind, 'CreateWorkitem 响应缺少有效的 id 字段', createRes.stdout)
+    invalidateYunxiaoWorkitemDetail(proj.refId, createdId)
     if (fallbackParentAssociateId) {
       try {
-        await requestWorkitemRelationRecordCreate(effective, proj.organizationId, createdId, 'ASSOCIATED', fallbackParentAssociateId, GITLAB_READ_TIMEOUT_MS)
+        await createYunxiaoWorkitemRelation(effective, proj, createdId, 'ASSOCIATED', fallbackParentAssociateId, GITLAB_READ_TIMEOUT_MS)
       } catch { /* best-effort */ }
     }
 
@@ -302,7 +304,7 @@ async function transitionWorkitemStage(
     const workitemTypeId = wtBag && typeof wtBag['id'] === 'string' ? wtBag['id'].trim() : ''
     const targetStatus = await findWorkflowStatusIdByStage(effective, proj, fetched.workitemId, workitemTypeId, targetStages)
     if (!targetStatus.ok) return targetStatus
-    const updRes = await requestWorkitemUpdate(effective, proj.organizationId, fetched.workitemId, { status: targetStatus.statusId }, GITLAB_READ_TIMEOUT_MS)
+    const updRes = await updateYunxiaoWorkitem(effective, proj, fetched.workitemId, { status: targetStatus.statusId }, GITLAB_READ_TIMEOUT_MS)
     if (!updRes.ok) return failYunxiao(updRes, updRes.stderr || updRes.stdout || opLabel + ' 状态流转失败', updRes, effective)
     const after = await fetchRawWorkitem(effective, proj, fetched.workitemId)
     const rawOut = after.ok ? after.raw : { ...fetched.raw, statusStageId: targetStages[0] }
@@ -339,7 +341,7 @@ export async function updateIssue(ctx: BackendContext, repo: RepositoryRef, key:
     if (Object.keys(fields).length === 0) return getIssue(ctx, repo, k, {}, opCtx)
     const resolved = await resolveRequiredWorkitemId(effective, proj, k)
     if (!resolved.ok) return resolved
-    const updRes = await requestWorkitemUpdate(effective, proj.organizationId, resolved.workitemId, fields, GITLAB_READ_TIMEOUT_MS)
+    const updRes = await updateYunxiaoWorkitem(effective, proj, resolved.workitemId, fields, GITLAB_READ_TIMEOUT_MS)
     if (!updRes.ok) return failYunxiao(updRes, updRes.stderr || updRes.stdout || '更新工作项失败', updRes, effective)
     const after = await fetchRawWorkitem(effective, proj, resolved.workitemId)
     if (!after.ok) { rememberYunxiaoIssueIdentity(proj.refId, { id: resolved.workitemId, key: resolved.key }); return { ok: false, error: after.error } }

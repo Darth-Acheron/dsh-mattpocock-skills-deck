@@ -33,11 +33,17 @@ import {
   parseYunxiaoRefId, repoRefId,
 } from '../model/repo-identity.js'
 import { resolveYunxiaoCoordinates } from '../model/workspace-config.js'
+import {
+  getCachedYunxiaoWorkitemDetail, invalidateYunxiaoWorkitemDetail,
+  normalizeFetchedWorkitemDetail, rememberYunxiaoWorkitemDetail,
+} from './detail-cache.js'
 import { probeYunxiaoProjexProject } from '../repo/current-user.js'
 import { looksLikeYunxiaoProjectRef } from '../repo/identity.js'
 import {
   requestProjectLabelCreate, requestProjectLabelsList,
   requestWorkitemCommentsList, requestWorkitemGet,
+  requestWorkitemRelationRecordCreate, requestWorkitemRelationRecordDelete, requestWorkitemUpdate,
+  type YunxiaoRelationType,
 } from '../requests.js'
 
 /** 仓库引用入参兼容类型（只取 refId 与 name）。 */
@@ -158,9 +164,10 @@ export async function fetchRawWorkitem(opCtx: CtxLike | null | undefined, proj: 
   }
   const bag = asRecord(res.data)
   if (!bag) return fail(ERROR_KIND.PARSE as ErrorKind, 'GetWorkitem 返回的不是有效的工作项 JSON 对象', res.stdout)
-  const key = rememberYunxiaoIssueIdentity(proj.refId, { id: bag['id'], serialNumber: bag['serialNumber'], key: bag['key'] ?? rawKey })
-  const workitemId = typeof bag['id'] === 'string' && bag['id'].trim() ? bag['id'].trim() : idOrSerial
-  return { ok: true, raw: bag, workitemId, key, response: res }
+  const normalizedBag = normalizeFetchedWorkitemDetail(bag)
+  const key = rememberYunxiaoIssueIdentity(proj.refId, { id: normalizedBag['id'], serialNumber: normalizedBag['serialNumber'], key: normalizedBag['key'] ?? rawKey })
+  const workitemId = typeof normalizedBag['id'] === 'string' && normalizedBag['id'].trim() ? normalizedBag['id'].trim() : idOrSerial
+  return { ok: true, raw: normalizedBag, workitemId, key, response: res }
 }
 
 /** 解析写接口必填的 26 位内部工作项 ID（命中缓存零请求，未命中调一次 GetWorkitem）。 */
@@ -172,6 +179,36 @@ export async function resolveRequiredWorkitemId(
   if (cachedId && cachedKey) return { ok: true, workitemId: cachedId, key: cachedKey }
   const fetched = await fetchRawWorkitem(opCtx, proj, rawKey)
   return fetched.ok ? { ok: true, workitemId: fetched.workitemId, key: fetched.key, raw: fetched.raw } : fetched
+}
+
+/** 统一包装 UpdateWorkitem：远端更新成功后立即失效该工作项详情缓存，避免写路径分散失效或在后续步骤失败时遗留旧缓存。 */
+export async function updateYunxiaoWorkitem(
+  opCtx: CtxLike | null | undefined, proj: ResolvedProjectRef, workitemId: string,
+  fields: Record<string, unknown>, timeoutMs: number = GITLAB_READ_TIMEOUT_MS,
+): Promise<YunxiaoHttpResult> {
+  const res = await requestWorkitemUpdate(opCtx, proj.organizationId, workitemId, fields, timeoutMs)
+  if (res.ok) invalidateYunxiaoWorkitemDetail(proj.refId, workitemId)
+  return res
+}
+
+/** 统一包装创建工作项关系记录：远端成功后立即失效源工作项详情缓存（覆盖原生 PARENT / DEPEND_ON / ASSOCIATED 变更）。 */
+export async function createYunxiaoWorkitemRelation(
+  opCtx: CtxLike | null | undefined, proj: ResolvedProjectRef, workitemId: string,
+  relationType: YunxiaoRelationType, targetWorkitemId: string, timeoutMs: number = GITLAB_READ_TIMEOUT_MS,
+): Promise<YunxiaoHttpResult> {
+  const res = await requestWorkitemRelationRecordCreate(opCtx, proj.organizationId, workitemId, relationType, targetWorkitemId, timeoutMs)
+  if (res.ok) invalidateYunxiaoWorkitemDetail(proj.refId, workitemId)
+  return res
+}
+
+/** 统一包装删除工作项关系记录：远端成功后立即失效源工作项详情缓存。 */
+export async function deleteYunxiaoWorkitemRelation(
+  opCtx: CtxLike | null | undefined, proj: ResolvedProjectRef, workitemId: string,
+  relationType: YunxiaoRelationType, targetWorkitemId: string, timeoutMs: number = GITLAB_READ_TIMEOUT_MS,
+): Promise<YunxiaoHttpResult> {
+  const res = await requestWorkitemRelationRecordDelete(opCtx, proj.organizationId, workitemId, relationType, targetWorkitemId, timeoutMs)
+  if (res.ok) invalidateYunxiaoWorkitemDetail(proj.refId, workitemId)
+  return res
 }
 
 /** 判断 SearchWorkitems 列表摘要是否缺失完整正文。 */
@@ -217,27 +254,51 @@ export async function runWithLimit<T, R>(
   return results
 }
 
-/** 为列表项按需并发补齐完整工作项详情（限制并发数为 PAGINATION.gitlab.labelWriteConcurrencyMax，确保文件头标记与标签不丢失）。 */
+/** 同步尝试复用 (refId, workitemId, gmtModified) 详情缓存；已有完整正文或命中缓存时返回结果，否则返回 null。 */
+function tryResolveCachedWorkitemDetail(proj: ResolvedProjectRef, item: RawBag): RawBag | null {
+  rememberYunxiaoIssueIdentity(proj.refId, { id: item['id'], serialNumber: item['serialNumber'], key: item['key'] })
+  if (!needsDetailEnrichment(item)) return item
+  const wid = typeof item['id'] === 'string' ? item['id'].trim() : ''
+  if (!wid) return null
+  const cached = getCachedYunxiaoWorkitemDetail(proj.refId, wid, item['gmtModified'])
+  return cached ? { ...item, ...cached } : null
+}
+
+/** 对未命中详情缓存的单行摘要拉取完整 GetWorkitem，规范化空正文后回填缓存并返回合并后的原始对象。 */
+async function fetchAndCacheWorkitemDetail(opCtx: CtxLike | null | undefined, proj: ResolvedProjectRef, item: RawBag): Promise<RawBag> {
+  const idOrSerial = (typeof item['id'] === 'string' && item['id'].trim()) || (typeof item['serialNumber'] === 'string' && item['serialNumber'].trim()) || ''
+  if (!idOrSerial) return item
+  try {
+    const res = await requestWorkitemGet(opCtx, proj.organizationId, idOrSerial, GITLAB_READ_TIMEOUT_MS)
+    const fullBag = res.ok ? asRecord(res.data) : null
+    if (!fullBag) return item
+    const merged: RawBag = { ...item, ...normalizeFetchedWorkitemDetail(fullBag) }
+    const fullId = (typeof merged['id'] === 'string' && merged['id'].trim()) || ''
+    rememberYunxiaoIssueIdentity(proj.refId, { id: fullBag['id'] ?? item['id'], serialNumber: fullBag['serialNumber'] ?? item['serialNumber'] })
+    if (fullId) rememberYunxiaoWorkitemDetail(proj.refId, fullId, merged)
+    return merged
+  } catch {
+    return item
+  }
+}
+
+/** 单行详情补齐入口：优先复用 (refId, workitemId, gmtModified) 详情缓存，未命中时再发 GetWorkitem 并回填缓存。 */
+export async function hydrateWorkitemDetail(opCtx: CtxLike | null | undefined, proj: ResolvedProjectRef, item: RawBag): Promise<RawBag> {
+  return tryResolveCachedWorkitemDetail(proj, item) ?? fetchAndCacheWorkitemDetail(opCtx, proj, item)
+}
+
+/** 为列表项按需并发补齐完整工作项详情（优先复用 (refId, workitemId, gmtModified) 详情缓存，未命中时再受控并发拉取）。 */
 export async function enrichWorkitemListDetails(opCtx: CtxLike | null | undefined, proj: ResolvedProjectRef, items: RawBag[]): Promise<RawBag[]> {
   const out = items.slice()
   const indices: number[] = []
   for (let i = 0; i < out.length; i++) {
-    rememberYunxiaoIssueIdentity(proj.refId, { id: out[i]['id'], serialNumber: out[i]['serialNumber'], key: out[i]['key'] })
-    if (needsDetailEnrichment(out[i])) indices.push(i)
+    const resolved = tryResolveCachedWorkitemDetail(proj, out[i])
+    if (resolved) out[i] = resolved
+    else indices.push(i)
   }
   if (indices.length === 0) return out
   await runWithLimit(indices, DETAIL_CONCURRENCY, async (idx) => {
-    const item = out[idx]
-    const idOrSerial = (typeof item['id'] === 'string' && item['id'].trim()) || (typeof item['serialNumber'] === 'string' && item['serialNumber'].trim()) || ''
-    if (!idOrSerial) return
-    try {
-      const res = await requestWorkitemGet(opCtx, proj.organizationId, idOrSerial, GITLAB_READ_TIMEOUT_MS)
-      const fullBag = res.ok ? asRecord(res.data) : null
-      if (fullBag) {
-        rememberYunxiaoIssueIdentity(proj.refId, { id: fullBag['id'] ?? item['id'], serialNumber: fullBag['serialNumber'] ?? item['serialNumber'] })
-        out[idx] = { ...item, ...fullBag }
-      }
-    } catch { /* best-effort */ }
+    out[idx] = await fetchAndCacheWorkitemDetail(opCtx, proj, out[idx])
   })
   return out
 }

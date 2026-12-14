@@ -106,6 +106,7 @@ export async function listSubIssues(
     // 3) 翻页扫描项目工作项列表，补齐摘要缺失正文，合并「原生 SUB 命中 / 原生 parentId 命中 / 文件头 DSH-PARENT 命中」
     const items: Issue[] = []
     const itemRaws: RawBag[] = []
+    const allSearchRows: RawBag[] = []
     const seenKeys = new Set<string>()
     const seenWorkitemIds = new Set<string>()
     let dropped = 0
@@ -156,7 +157,23 @@ export async function listSubIssues(
         validRows.push(bag)
       }
 
-      const enrichedRows = await enrichWorkitemListDetails(effective, proj, validRows)
+      const candidateRows: RawBag[] = []
+      const wantParentIdLower = wantParentId.toLowerCase()
+      for (const bag of validRows) {
+        rememberYunxiaoIssueIdentity(proj.refId, { id: bag['id'], serialNumber: bag['serialNumber'] })
+        allSearchRows.push(bag)
+        const rawId = typeof bag['id'] === 'string' ? bag['id'].trim() : ''
+        const rawIdLower = rawId.toLowerCase()
+        if (rawIdLower && rawIdLower === wantParentIdLower) continue
+        const normParentId = normalizeYunxiaoParentId(bag['parentId'])
+        const matchedByNativeSub = Boolean(rawIdLower && nativeSubIds.has(rawIdLower))
+        if (normParentId && normParentId.toLowerCase() !== wantParentIdLower && !matchedByNativeSub) {
+          continue
+        }
+        candidateRows.push(bag)
+      }
+
+      const enrichedRows = await enrichWorkitemListDetails(effective, proj, candidateRows)
       for (const raw of enrichedRows) {
         if (items.length >= MAX_SUB_ISSUES) {
           capped = true
@@ -216,7 +233,11 @@ export async function listSubIssues(
     }
 
     if (items.length > 0) {
-      await enrichYunxiaoIssuesGraph(effective, proj, itemRaws, items)
+      await enrichYunxiaoIssuesGraph(effective, proj, itemRaws, items, {
+        extraKnownRaw: allSearchRows,
+        degradeOnProbeError: true,
+        readOp: 'subIssues',
+      })
     }
 
     if (dropped > 0 && items.length === 0) {

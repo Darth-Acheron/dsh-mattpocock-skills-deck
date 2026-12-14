@@ -21,11 +21,22 @@ import { PAGINATION } from '../../../contract/pagination.js'
 import { fail } from '../../../kernel/preflight.js'
 import { GITLAB_SLOW_READ_TIMEOUT_MS } from '../../../../shared/time-config/src/values.js'
 import { failYunxiao } from '../errors.js'
-import { classifyYunxiaoIssueInput, resolveYunxiaoIssueKey } from '../model/description-markers.js'
+import {
+  classifyYunxiaoIssueInput,
+  normalizeYunxiaoParentId,
+  rememberYunxiaoIssueIdentity,
+  resolveYunxiaoIssueKey,
+} from '../model/description-markers.js'
 import { enrichYunxiaoIssuesGraph } from '../graph/read.js'
-import { normalizeYunxiaoIssue } from '../model/normalize.js'
+import {
+  deriveYunxiaoStateAndReason,
+  normalizeYunxiaoIssue,
+  normalizeYunxiaoLabels,
+  toIsoTimestamp,
+} from '../model/normalize.js'
 import { requestWorkitemsSearch } from '../requests.js'
 import { emitReadDegraded } from '../support/read-log.js'
+import { rememberYunxiaoWorkitemDetail } from './detail-cache.js'
 import {
   DEFAULT_WORKITEM_CATEGORIES,
   enrichWorkitemComments,
@@ -49,38 +60,87 @@ function commentsWantOf(opts: GetOpts | null | undefined): number | null {
   return Math.max(0, Math.min(COMMENTS_MAX, Math.floor(c.first)))
 }
 
-function filterMatchesIssue(issue: Issue, filter: ListFilter | null | undefined, refId: string): boolean {
-  if (!filter) return true
-  if (filter.state === 'open' || filter.state === 'closed') {
-    if (issue.state !== filter.state) return false
+interface CompiledListFilter {
+  readonly state: 'open' | 'closed' | null
+  readonly type: string | null
+  readonly parentKeyMode: 'any' | 'null' | 'exact'
+  readonly parentKeyExact: string
+  readonly wantLabels: readonly string[]
+  readonly keySet: ReadonlySet<string> | null
+  readonly sinceEpoch: number | null
+}
+
+/** 将一次 list 查询的过滤条件预编译为标准化结构，避免富化前后重复解析 Set 与时间戳。 */
+function compileListFilter(filter: ListFilter | null | undefined, refId: string): CompiledListFilter | null {
+  if (!filter) return null
+  const state = filter.state === 'open' || filter.state === 'closed' ? filter.state : null
+  const type = filter.type || null
+  let parentKeyMode: 'any' | 'null' | 'exact' = 'any'
+  let parentKeyExact = ''
+  if (filter.parentKey === null) {
+    parentKeyMode = 'null'
+  } else if (filter.parentKey !== undefined) {
+    parentKeyMode = 'exact'
+    parentKeyExact = resolveYunxiaoIssueKey(refId, filter.parentKey) || String(filter.parentKey).trim()
   }
-  if (filter.type && issue.type !== filter.type) return false
-  if (filter.parentKey !== undefined) {
-    if (filter.parentKey === null) {
-      if (issue.parentKey !== null) return false
-    } else {
-      const wantParent = resolveYunxiaoIssueKey(refId, filter.parentKey) || String(filter.parentKey).trim()
-      if (issue.parentKey !== wantParent) return false
-    }
+  const wantLabels = Array.isArray(filter.labels)
+    ? filter.labels.map((l) => String(l || '').trim().toLowerCase()).filter(Boolean)
+    : []
+  const keySet = Array.isArray(filter.keys) && filter.keys.length > 0
+    ? new Set(filter.keys.map((k) => resolveYunxiaoIssueKey(refId, k) || String(k || '').trim()).filter(Boolean))
+    : null
+  const parsedSince = typeof filter.since === 'string' && filter.since.trim() ? Date.parse(filter.since.trim()) : NaN
+  const sinceEpoch = Number.isFinite(parsedSince) ? parsedSince : null
+  return { state, type, parentKeyMode, parentKeyExact, wantLabels, keySet, sinceEpoch }
+}
+
+function matchesLabelNames(wantLabels: readonly string[], actualNames: Iterable<string>): boolean {
+  if (wantLabels.length === 0) return true
+  const actualSet = new Set(actualNames)
+  for (const wl of wantLabels) {
+    if (!actualSet.has(wl)) return false
   }
-  if (Array.isArray(filter.labels) && filter.labels.length > 0) {
-    const issueLabelSet = new Set((issue.labels || []).map((l) => l.name.trim().toLowerCase()))
-    for (const wantLabel of filter.labels) {
-      const wl = String(wantLabel || '').trim().toLowerCase()
-      if (wl && !issueLabelSet.has(wl)) return false
-    }
+  return true
+}
+
+function matchesUpdatedSince(sinceEpoch: number | null, updatedIso: string | null | undefined): boolean {
+  if (sinceEpoch === null || !updatedIso) return true
+  const updatedEpoch = Date.parse(updatedIso)
+  return !Number.isFinite(updatedEpoch) || updatedEpoch >= sinceEpoch
+}
+
+/** 在拉取正文详情前，仅基于 SearchWorkitems 摘要已自带字段筛掉明确不匹配的候选行。 */
+function preFilterSearchRow(raw: RawBag, compiled: CompiledListFilter | null, refId: string): boolean {
+  if (!compiled) return true
+  if (compiled.state && deriveYunxiaoStateAndReason(raw).state !== compiled.state) return false
+  if (compiled.keySet) {
+    const rowKey =
+      resolveYunxiaoIssueKey(refId, raw['serialNumber']) ||
+      resolveYunxiaoIssueKey(refId, raw['id']) ||
+      (typeof raw['key'] === 'string' ? raw['key'].trim() : '')
+    if (rowKey && !compiled.keySet.has(rowKey)) return false
   }
-  if (Array.isArray(filter.keys) && filter.keys.length > 0) {
-    const keySet = new Set(
-      filter.keys.map((k) => resolveYunxiaoIssueKey(refId, k) || String(k || '').trim()).filter(Boolean),
-    )
-    if (!keySet.has(issue.key)) return false
+  const updatedIso =
+    toIsoTimestamp(raw['gmtModified'] ?? raw['updatedAt'] ?? raw['updated_at']) ||
+    toIsoTimestamp(raw['gmtCreate'] ?? raw['createdAt'] ?? raw['created_at'])
+  if (!matchesUpdatedSince(compiled.sinceEpoch, updatedIso)) return false
+  if (compiled.wantLabels.length > 0 && Array.isArray(raw['labels'])) {
+    if (!matchesLabelNames(compiled.wantLabels, normalizeYunxiaoLabels(raw).map((l) => l.name.trim().toLowerCase()))) return false
   }
-  if (typeof filter.since === 'string' && filter.since.trim()) {
-    const sinceEpoch = Date.parse(filter.since.trim())
-    const updatedEpoch = issue.updatedAt ? Date.parse(issue.updatedAt) : NaN
-    if (Number.isFinite(sinceEpoch) && Number.isFinite(updatedEpoch) && updatedEpoch < sinceEpoch) return false
-  }
+  if (compiled.parentKeyMode === 'null' && normalizeYunxiaoParentId(raw['parentId'])) return false
+  return true
+}
+
+/** 在正文详情与关系图谱补齐后，对完整 Issue 执行最终契约过滤。 */
+function filterMatchesIssue(issue: Issue, compiled: CompiledListFilter | null): boolean {
+  if (!compiled) return true
+  if (compiled.state && issue.state !== compiled.state) return false
+  if (compiled.type && issue.type !== compiled.type) return false
+  if (compiled.parentKeyMode === 'null' && issue.parentKey !== null) return false
+  if (compiled.parentKeyMode === 'exact' && issue.parentKey !== compiled.parentKeyExact) return false
+  if (!matchesLabelNames(compiled.wantLabels, (issue.labels || []).map((l) => l.name.trim().toLowerCase()))) return false
+  if (compiled.keySet && !compiled.keySet.has(issue.key)) return false
+  if (!matchesUpdatedSince(compiled.sinceEpoch, issue.updatedAt)) return false
   return true
 }
 
@@ -139,10 +199,19 @@ export async function listIssues(
     const rawRows = (res.data as unknown[]).filter(
       (r): r is RawBag => Boolean(r) && typeof r === 'object' && !Array.isArray(r),
     )
-    const enrichedRows = await enrichWorkitemListDetails(effective, proj, rawRows)
+    for (const raw of rawRows) {
+      rememberYunxiaoIssueIdentity(proj.refId, { id: raw['id'], serialNumber: raw['serialNumber'] })
+    }
+    const compiledFilter = compileListFilter(filter, proj.refId)
+    const candidateRows = rawRows.filter((raw) => preFilterSearchRow(raw, compiledFilter, proj.refId))
+    const enrichedRows = await enrichWorkitemListDetails(effective, proj, candidateRows)
     const allIssues = enrichedRows.map((raw) => normalizeYunxiaoIssue(raw, repo))
-    await enrichYunxiaoIssuesGraph(effective, proj, enrichedRows, allIssues)
-    const filtered = allIssues.filter((iss) => filterMatchesIssue(iss, filter, proj.refId))
+    await enrichYunxiaoIssuesGraph(effective, proj, enrichedRows, allIssues, {
+      extraKnownRaw: rawRows,
+      degradeOnProbeError: true,
+      readOp: 'list',
+    })
+    const filtered = allIssues.filter((iss) => filterMatchesIssue(iss, compiledFilter))
 
     const hasMore = hasMoreYunxiaoPage(res.headers, rawRows.length, LIST_PER_PAGE)
     const out: IssueListResult = { ok: true, data: filtered }
@@ -186,11 +255,12 @@ export async function getIssue(
       emitReadDegraded(effective, 'get', 'get:transport', Date.now() - t0, fetched.error.kind)
       return { ok: false, error: fetched.error }
     }
+    rememberYunxiaoWorkitemDetail(proj.refId, fetched.workitemId, fetched.raw)
 
     const wantComments = commentsWantOf(opts)
     await enrichWorkitemComments(effective, proj, fetched.raw, fetched.workitemId, wantComments)
     const issue = normalizeYunxiaoIssue(fetched.raw, repo)
-    await enrichYunxiaoIssuesGraph(effective, proj, [fetched.raw], [issue])
+    await enrichYunxiaoIssuesGraph(effective, proj, [fetched.raw], [issue], { readOp: 'get' })
     return { ok: true, data: issue }
   } catch (err: unknown) {
     const failed = failYunxiao(err, errMsg(err), err, effective)

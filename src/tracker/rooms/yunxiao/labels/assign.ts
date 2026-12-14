@@ -19,7 +19,7 @@ import { GITLAB_READ_TIMEOUT_MS } from '../../../../shared/time-config/src/value
 import { asRecord, failYunxiao } from '../errors.js'
 import { classifyYunxiaoIssueInput } from '../model/description-markers.js'
 import { normalizeYunxiaoIssue } from '../model/normalize.js'
-import { requestWorkitemFieldConfig, requestWorkitemUpdate } from '../requests.js'
+import { requestWorkitemFieldConfig } from '../requests.js'
 import {
   checkExpectedUpdatedAt,
   ensureProjectLabelIdsForWrite,
@@ -27,6 +27,7 @@ import {
   fetchRawWorkitem,
   normalizeLabelInputs,
   resolveProjectRef,
+  updateYunxiaoWorkitem,
   type CtxLike,
   type RawBag,
   type RepoLike,
@@ -89,9 +90,9 @@ export async function setLabels(
     const lblRes = await ensureProjectLabelIdsForWrite(effective, proj, wanted)
     if (!lblRes.ok) return lblRes
 
-    const updRes = await requestWorkitemUpdate(
+    const updRes = await updateYunxiaoWorkitem(
       effective,
-      proj.organizationId,
+      proj,
       fetched.workitemId,
       { [labelFieldKey]: lblRes.labelIds },
       GITLAB_READ_TIMEOUT_MS,

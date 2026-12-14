@@ -19,14 +19,13 @@ import { fail } from '../../../kernel/preflight.js'
 import { GITLAB_SLOW_READ_TIMEOUT_MS } from '../../../../shared/time-config/src/values.js'
 import { hasNextYunxiaoPage } from '../client.js'
 import { failYunxiao } from '../errors.js'
-import { enrichYunxiaoIssuesGraph } from '../graph/read.js'
-import { normalizeYunxiaoIssue } from '../model/normalize.js'
+import { rememberYunxiaoIssueIdentity } from '../model/description-markers.js'
+import { deriveYunxiaoStateAndReason, normalizeYunxiaoIssue } from '../model/normalize.js'
 import { requestWorkitemsSearch } from '../requests.js'
 import { emitReadDegraded } from '../support/read-log.js'
 import { counts } from './counts.js'
 import {
   DEFAULT_WORKITEM_CATEGORIES,
-  enrichWorkitemListDetails,
   errMsg,
   resolveLabelFilterConditions,
   resolveProjectRef,
@@ -129,13 +128,20 @@ export async function listPage(
       rawRows.push(row as RawBag)
     }
 
-    const enriched = await enrichWorkitemListDetails(effective, proj, rawRows)
-    let items: Issue[] = enriched.map((r) => normalizeYunxiaoIssue(r, repo))
-    await enrichYunxiaoIssuesGraph(effective, proj, enriched, items)
-    const wantState = filter && (filter.state === 'open' || filter.state === 'closed') ? filter.state : ''
-    if (wantState) {
-      items = items.filter((iss) => iss.state === wantState)
+    // 契约定义 listPage 为薄行（fieldGroups: ['row', 'labels']），不发 GetWorkitem 或 DEPEND_ON 探测；
+    // 先把本页所有行的 id/serialNumber 注册到身份桥接表，确保同页原生 parentId 可零开销解析出纯数字 parentKey。
+    for (const r of rawRows) {
+      rememberYunxiaoIssueIdentity(proj.refId, {
+        id: r['id'],
+        serialNumber: r['serialNumber'],
+        key: r['key'],
+      })
     }
+    const wantState = filter && (filter.state === 'open' || filter.state === 'closed') ? filter.state : ''
+    const matchedRows = wantState
+      ? rawRows.filter((r) => deriveYunxiaoStateAndReason(r).state === wantState)
+      : rawRows
+    const items: Issue[] = matchedRows.map((r) => normalizeYunxiaoIssue(r, repo))
 
     const nextCursor = hasNextYunxiaoPage(res.headers) ? String(page + 1) : null
     let total: number
